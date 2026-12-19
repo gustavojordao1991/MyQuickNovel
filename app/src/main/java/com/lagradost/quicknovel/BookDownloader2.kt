@@ -263,30 +263,88 @@ object BookDownloader2Helper {
         }
     }
 
-    fun hasEpub(activity: Activity?, name: String): Boolean {
-        if (activity == null) return false
-
-        if (!activity.checkWrite()) {
-            activity.requestRW()
-            return false
-        }
-
-        val relativePath = (Environment.DIRECTORY_DOWNLOADS + "${fs}Epub${fs}")
+    /**
+     * Resolves an existing generated EPUB as a shareable content:// URI, checking:
+     * 1. User-configured SAF content:// folder
+     * 2. App external Downloads/Epub directory (direct File + FileProvider)
+     * 3. App internal filesDir/Fallback-Epub directory (direct File + FileProvider)
+     */
+    fun resolveEpubFileUri(context: Context, name: String): Uri? {
         val displayName = "${sanitizeFilename(name)}.epub"
 
-        if (isScopedStorage()) {
-            val cr = activity.contentResolver ?: return false
-            val fileUri =
-                cr.getExistingDownloadUriOrNullQ(relativePath, displayName) ?: return false
-            val fileLength = cr.getFileLength(fileUri) ?: return false
-            return fileLength != 0L
-        } else {
-            val normalPath =
-                "${Environment.getExternalStorageDirectory()}${fs}$relativePath$displayName"
-
-            val bookFile = File(normalPath)
-            return bookFile.exists()
+        // 1. User-configured SAF content:// folder
+        val (baseDir, rawPath) = context.getBasePath()
+        if (rawPath != null && rawPath.startsWith("content://") && baseDir != null) {
+            try {
+                val found = baseDir.findFile(displayName)
+                if (found != null) {
+                    val uri = found.uriOrThrow()
+                    return toShareableUri(context, uri)
+                }
+            } catch (_: Exception) {
+            }
         }
+
+        // 2. App external files Download/Epub (no storage permission needed)
+        val extDir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+        if (extDir != null) {
+            val extFile = File(File(extDir, "Epub"), displayName)
+            if (extFile.exists() && extFile.length() > 0L) {
+                return toShareableUri(context, Uri.fromFile(extFile))
+            }
+        }
+
+        // 3. App internal Fallback-Epub (always writable)
+        val fallbackFile = File(File(context.filesDir, "Fallback-Epub"), displayName)
+        if (fallbackFile.exists() && fallbackFile.length() > 0L) {
+            return toShareableUri(context, Uri.fromFile(fallbackFile))
+        }
+
+        return null
+    }
+
+    /**
+     * Opens an OutputStream for generating an EPUB, never failing on SafeFile file:// quirks.
+     */
+    fun openEpubOutputStream(context: Context, name: String): Pair<java.io.OutputStream, String> {
+        val displayName = "${sanitizeFilename(name)}.epub"
+
+        // 1. Try user-configured SAF content:// folder if selected
+        val (baseDir, rawPath) = context.getBasePath()
+        if (rawPath != null && rawPath.startsWith("content://") && baseDir != null) {
+            try {
+                baseDir.findFile(displayName)?.delete()
+                val safFile = baseDir.createFileOrThrow(displayName)
+                val out = safFile.openOutputStream(append = false)
+                if (out != null) return out to "$rawPath/$displayName"
+            } catch (e: Exception) {
+                logError(e)
+            }
+        }
+
+        // 2. Direct java.io.File in app external Downloads/Epub (no permissions required)
+        val extDir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+        if (extDir != null) {
+            try {
+                val epubDir = File(extDir, "Epub").apply { mkdirs() }
+                val target = File(epubDir, displayName)
+                if (target.exists()) target.delete()
+                return target.outputStream() to target.absolutePath
+            } catch (e: Exception) {
+                logError(e)
+            }
+        }
+
+        // 3. Guaranteed internal fallback
+        val fallbackDir = File(context.filesDir, "Fallback-Epub").apply { mkdirs() }
+        val fallbackTarget = File(fallbackDir, displayName)
+        if (fallbackTarget.exists()) fallbackTarget.delete()
+        return fallbackTarget.outputStream() to fallbackTarget.absolutePath
+    }
+
+    fun hasEpub(activity: Activity?, name: String): Boolean {
+        if (activity == null) return false
+        return resolveEpubFileUri(activity, name) != null
     }
 
     fun copyAllData(
@@ -603,17 +661,10 @@ object BookDownloader2Helper {
     fun openEpub(activity: Activity?, name: String, openInApp: Boolean? = null) {
         if (activity == null) throw IOException("No activity")
 
-        if (!activity.checkWrite()) {
-            activity.requestRW()
-            return
-        }
-
         val settingsManager = PreferenceManager.getDefaultSharedPreferences(activity)
-        val subDir =
-            activity.getBasePath().first ?: getDefaultDir(activity) ?: throw IOException("No file")
         val displayName = "${sanitizeFilename(name)}.epub"
-        val foundFile = subDir.findFileOrThrow(displayName)
-        val rawUri = foundFile.uriOrThrow()
+        val shareUri = resolveEpubFileUri(activity, name)
+            ?: throw IOException("EPUB not found: $displayName")
 
         val useExternal = when (openInApp) {
             true -> false
@@ -622,7 +673,6 @@ object BookDownloader2Helper {
         }
 
         if (useExternal) {
-            val shareUri = toShareableUri(activity, rawUri)
             val externalIntent = Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(shareUri, "application/epub+zip")
                 clipData = android.content.ClipData.newRawUri(displayName, shareUri)
@@ -640,8 +690,10 @@ object BookDownloader2Helper {
                 showToast("Erro ao abrir EPUB externamente: ${e.message}")
             }
         } else {
-            val myIntent = Intent(activity, ReadActivity2::class.java)
-            myIntent.setDataAndType(rawUri, "application/epub+zip")
+            val myIntent = Intent(activity, ReadActivity2::class.java).apply {
+                setDataAndType(shareUri, "application/epub+zip")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
             activity.startActivity(myIntent)
         }
     }
@@ -649,10 +701,9 @@ object BookDownloader2Helper {
     fun shareEpub(activity: Activity?, name: String) {
         if (activity == null) return
         try {
-            val subDir = activity.getBasePath().first ?: getDefaultDir(activity) ?: throw IOException("No file")
             val displayName = "${sanitizeFilename(name)}.epub"
-            val foundFile = subDir.findFileOrThrow(displayName)
-            val shareUri = toShareableUri(activity, foundFile.uriOrThrow())
+            val shareUri = resolveEpubFileUri(activity, name)
+                ?: throw IOException("EPUB not found: $displayName")
             val sendIntent = Intent(Intent.ACTION_SEND).apply {
                 type = "application/epub+zip"
                 putExtra(Intent.EXTRA_STREAM, shareUri)
@@ -793,10 +844,6 @@ object BookDownloader2Helper {
         synopsis: String?
     ) {
         if (activity == null) throw ErrorLoadingException("No activity")
-        if (!activity.checkWrite()) {
-            activity.requestRW()
-            return
-        }
 
         try {
             val sApiName = sanitizeFilename(apiName)
@@ -804,30 +851,8 @@ object BookDownloader2Helper {
             val sName = sanitizeFilename(name)
             val id = "$sApiName$sAuthor$sName".hashCode()
 
-            val subDir = activity.getBasePath().first ?: getDefaultDir(activity)
-            ?: throw IOException("No file")
-
-            val displayName = "${sanitizeFilename(name)}.epub"
-            subDir.findFile(displayName)?.delete()
-            
-            val file = try {
-                subDir.createFileOrThrow(displayName)
-            } catch (e: SecurityException) {
-                // FALLBACK: If we don't have SAF permission for the chosen directory, 
-                // use the app's internal files directory so the user isn't blocked.
-                logError(e)
-                val fallbackRoot = SafeFile.fromUri(activity, File(activity.filesDir, "Fallback-Epub").apply { mkdirs() }.toUri())
-                fallbackRoot?.findFile(displayName)?.delete()
-                activity.runOnUiThread {
-                    Toast.makeText(activity, "Storage inaccessible, using internal fallback", Toast.LENGTH_LONG).show()
-                }
-                val result = fallbackRoot?.createFileOrThrow(displayName)
-                if (result == null) throw IOException("Failed to create fallback file")
-                result
-            }
-
-            val fileStream =
-                file.openOutputStream(append = false) ?: throw IOException("No outputfile")
+            val (fileStream, savedLocation) = openEpubOutputStream(activity, name)
+            android.util.Log.d("EpubExport", "Generating EPUB to: $savedLocation")
 
             val epubFile = File(
                 activity.filesDir.toString() + getDirectory(sApiName, sAuthor, sName),
@@ -1557,12 +1582,9 @@ object BookDownloader2 {
     private fun openEpub(name: String, openInApp: Boolean? = null) {
         try {
             BookDownloader2Helper.openEpub(activity, name, openInApp)
-        } catch (e: ErrorLoadingException) {
-            showToast("File not found or can't create file. Please setup a custom folder path in storage settings of our app.")
-        } catch (e: IOException) {
-            showToast("File not found or can't create file. Please setup a custom folder path in storage settings of our app.")
         } catch (t: Throwable) {
-            showToast("File not found or can't create file. Please setup a custom folder path in storage settings of our app.")
+            logError(t)
+            showToast("Erro ao abrir EPUB: ${t.message ?: t.javaClass.simpleName}")
         }
     }
 
