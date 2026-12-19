@@ -1611,6 +1611,9 @@ object BookDownloader2 {
             pendingActionMutex.withLock {
                 pendingAction[id] = action
             }
+            if (action == DownloadActionType.Resume) {
+                android.util.Log.d("DownloadRetry", "Queued Resume for live download $id")
+            }
         }
     }
 
@@ -2789,6 +2792,7 @@ object BookDownloader2 {
         val downloadedTotal = java.util.concurrent.atomic.AtomicLong(0L) // how many successful get requests
         val failedChapters = java.util.concurrent.atomic.AtomicLong(0L)  // chapters that failed all retries — tracked but do NOT abort the loop
         val consecutiveFailures = java.util.concurrent.atomic.AtomicInteger(0)
+        val autoPaused = java.util.concurrent.atomic.AtomicBoolean(false)
 
         try {
             // 1. download the image
@@ -2820,7 +2824,11 @@ object BookDownloader2 {
                                 DownloadState.IsPaused
                             }
 
-                            DownloadActionType.Resume -> DownloadState.IsDownloading
+                            DownloadActionType.Resume -> {
+                                consecutiveFailures.set(0)
+                                autoPaused.set(false)
+                                DownloadState.IsDownloading
+                            }
                             DownloadActionType.Stop -> DownloadState.IsStopped
                             else -> null
                         }?.let { newState ->
@@ -2889,7 +2897,7 @@ object BookDownloader2 {
                                 // not abort the entire download of a 2000-chapter novel.
                                 failedChapters.incrementAndGet()
                                 val currentFails = consecutiveFailures.incrementAndGet()
-                                if (currentFails >= 10) {
+                                if (currentFails >= 10 && autoPaused.compareAndSet(false, true)) {
                                     // Persistent failures: auto-pause to prevent heavy loops and notify the user
                                     addPendingActionAsync(id, DownloadActionType.Pause)
                                     main {
@@ -2936,8 +2944,11 @@ object BookDownloader2 {
 
             // Fix: Determine final state from actual outcome.
             // Failed only if nothing was downloaded at all; otherwise Done (even if some chapters failed).
-            val finalState = if (downloadedTotal.get() == 0L && failedChapters.get() > 0L)
-                DownloadState.IsFailed else DownloadState.IsDone
+            val finalState = when {
+                currentState == DownloadState.IsPaused && failedChapters.get() > 0L -> DownloadState.IsPaused
+                downloadedTotal.get() == 0L && failedChapters.get() > 0L -> DownloadState.IsFailed
+                else -> DownloadState.IsDone
+            }
             changeDownload(id) {
                 this.progress = totalItems.toLong()
                 this.downloaded = range.endInclusive + 1 - range.start + alreadyDownloaded
@@ -2983,6 +2994,7 @@ object BookDownloader2 {
         val downloadedTotal = java.util.concurrent.atomic.AtomicLong(0L)
         val failedChapters = java.util.concurrent.atomic.AtomicLong(0L)  // chapters that failed all retries — tracked but do NOT break the loop
         val consecutiveFailures = java.util.concurrent.atomic.AtomicInteger(0)
+        val autoPaused = java.util.concurrent.atomic.AtomicBoolean(false)
 
         try {
             downloadImage(load, sApiName, sAuthor, sName, filesDir)
@@ -3006,7 +3018,11 @@ object BookDownloader2 {
                     while (true) {
                         when (consumeAction(id)) {
                             DownloadActionType.Pause -> DownloadState.IsPaused
-                            DownloadActionType.Resume -> DownloadState.IsDownloading
+                            DownloadActionType.Resume -> {
+                                consecutiveFailures.set(0)
+                                autoPaused.set(false)
+                                DownloadState.IsDownloading
+                            }
                             DownloadActionType.Stop -> DownloadState.IsStopped
                             else -> null
                         }?.let { newState ->
@@ -3055,7 +3071,7 @@ object BookDownloader2 {
                                 // Skip the failed chapter; do not abort the batch download.
                                 failedChapters.incrementAndGet()
                                 val currentFails = consecutiveFailures.incrementAndGet()
-                                if (currentFails >= 10) {
+                                if (currentFails >= 10 && autoPaused.compareAndSet(false, true)) {
                                     addPendingActionAsync(id, DownloadActionType.Pause)
                                     main {
                                         showToast("Download paused: Server is rate-limiting or blocking requests. Please try again later.", Toast.LENGTH_LONG)
@@ -3086,8 +3102,11 @@ object BookDownloader2 {
                 setSuffixData(load, api.name)
             }
 
-            val finalState = if (downloadedTotal.get() == 0L && failedChapters.get() > 0L)
-                DownloadState.IsFailed else DownloadState.IsDone
+            val finalState = when {
+                currentState == DownloadState.IsPaused && failedChapters.get() > 0L -> DownloadState.IsPaused
+                downloadedTotal.get() == 0L && failedChapters.get() > 0L -> DownloadState.IsFailed
+                else -> DownloadState.IsDone
+            }
             changeDownload(id) {
                 this.progress = totalItems
                 this.downloaded = downloadedTotal.get()
