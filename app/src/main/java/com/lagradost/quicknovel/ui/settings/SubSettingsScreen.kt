@@ -684,6 +684,20 @@ fun SubSettingsScreen(
                         }
 
                         item {
+                            SwitchPreferenceCard(
+                                title = "Abrir EPUB em outro app",
+                                summary = "Abre arquivos EPUB usando um leitor externo (Moon+ Reader, ReadEra, etc.)",
+                                checked = getBoolean("external_epub_reader", false),
+                                iconRes = R.drawable.ic_baseline_open_in_new_24,
+                                onCheckedChange = { checked ->
+                                    sharedPrefs.edit().putBoolean("external_epub_reader", checked).apply()
+                                    onPreferenceChange("external_epub_reader", checked)
+                                    changeTrigger++
+                                }
+                            )
+                        }
+
+                        item {
                             ActionPreferenceCard(
                                 title = "Check for Update",
                                 summary = "Force scan GitHub for newer versions of the app",
