@@ -661,7 +661,8 @@ object BookDownloader2Helper {
         data: ChapterData,
         forceReload: Boolean = false,
         maxTries: Int = 5,
-        onAttemptError: (suspend () -> Unit)? = null
+        onAttemptError: (suspend () -> Unit)? = null,
+        shouldAbort: (() -> Boolean)? = null
     ): Boolean = withContext(Dispatchers.IO) {
         val rFile = File(filepath)
         if (rFile.exists() && rFile.length() > 0 && !forceReload) {
@@ -671,6 +672,9 @@ object BookDownloader2Helper {
         if (rFile.isDirectory) rFile.delete()
         val rateLimit = api.rateLimitTime > 0
         for (i in 0..maxTries) {
+            if (shouldAbort?.invoke() == true) {
+                return@withContext false
+            }
             // Lock the rate-limit mutex only for the HTTP request itself.
             // Releasing it before the backoff sleep lets other coroutines make progress.
             if (rateLimit) {
@@ -709,10 +713,19 @@ object BookDownloader2Helper {
                 // Report attempt error immediately so the adaptive controller can back off
                 onAttemptError?.invoke()
                 // Fix: Exponential backoff on failure — 2s, 4s, 8s, 16s, 32s (capped).
-                // Mimics human behaviour and avoids triggering server-side rate limiting.
+                // Slice sleep so Pause/Stop aborts retries promptly.
                 val backoffMs = minOf(2000L * (1L shl i), 32000L)
-                delay(backoffMs)
+                var slept = 0L
+                while (slept < backoffMs) {
+                    if (shouldAbort?.invoke() == true) {
+                        return@withContext false
+                    }
+                    val step = minOf(250L, backoffMs - slept)
+                    delay(step)
+                    slept += step
+                }
                 if (api.rateLimitTime > 0) {
+                    if (shouldAbort?.invoke() == true) return@withContext false
                     delay(api.rateLimitTime)
                 }
             }
@@ -1564,57 +1577,139 @@ object BookDownloader2 {
 
     private val pendingActionMutex = Mutex()
     private val pendingAction: HashMap<Int, DownloadActionType> = hashMapOf()
+    private val liveStates = java.util.concurrent.ConcurrentHashMap<Int, DownloadState>()
 
     fun addPendingAction(id: Int, action: DownloadActionType) = ioSafe {
         addPendingActionAsync(id, action)
     }
 
+    fun resumeCard(card: DownloadFragment.DownloadDataLoaded) = ioSafe {
+        val ctx = context ?: return@ioSafe
+        val hasLiveCoroutine = currentDownloadsMutex.withLock { currentDownloads.contains(card.id) }
+        if (hasLiveCoroutine) {
+            addPendingActionAsync(card.id, DownloadActionType.Resume)
+            return@ioSafe
+        }
+
+        android.util.Log.d("DownloadRetry", "Resuming novel ${card.id} directly from card")
+        downloadInfoMutex.withLock {
+            val existing = downloadProgress[card.id]
+            val updated = (existing ?: DownloadProgressState(
+                state = DownloadState.IsPending,
+                progress = card.downloadedCount,
+                total = card.downloadedTotal,
+                downloaded = card.downloadedCount,
+                lastUpdatedMs = System.currentTimeMillis(),
+                etaMs = null,
+            )).apply {
+                state = DownloadState.IsPending
+                lastUpdatedMs = System.currentTimeMillis()
+            }
+            downloadProgress[card.id] = updated
+            downloadProgressChanged.invoke(Pair(card.id, updated))
+        }
+
+        val dao = com.lagradost.quicknovel.db.AppDatabase.getDatabase(ctx).novelDao()
+        dao.updateDownloadProgress(card.id, DownloadState.IsPending.ordinal, card.downloadedCount, card.downloadedTotal)
+        DownloadFileWorkManager.download(card, ctx)
+    }
+
     private suspend fun addPendingActionAsync(id: Int, action: DownloadActionType) {
-        // SSOT: Allow actions if the novel is in the download map and is in an active state.
-        // We check state because currentDownloads might not be populated yet if the thread is just starting up.
-        val (isActive, isOrphanedPause, hasLiveCoroutine) = downloadInfoMutex.withLock {
+        val (isActive, hasLiveCoroutine) = downloadInfoMutex.withLock {
             val progress = downloadProgress[id]
             if (progress == null) {
-                Triple(false, false, false)
+                false to currentDownloadsMutex.withLock { currentDownloads.contains(id) }
             } else {
                 val activeState = progress.state == DownloadState.IsDownloading ||
                         progress.state == DownloadState.IsPending ||
                         progress.state == DownloadState.IsPaused
-                // An "orphaned pause" is a download showing IsPaused in-memory but with no
-                // live coroutine. This happens when the app is killed mid-download.
-                val hasLiveCoroutine = currentDownloadsMutex.withLock { currentDownloads.contains(id) }
-                Triple(activeState, activeState && !hasLiveCoroutine, hasLiveCoroutine)
+                val hasLive = currentDownloadsMutex.withLock { currentDownloads.contains(id) }
+                activeState to hasLive
             }
         }
 
-        // If we are NOT in an active state (Downloading/Pending/Paused), 
-        // we only allow the Resume action (which will trigger a new download job).
+        if (action == DownloadActionType.Pause || action == DownloadActionType.Stop) {
+            val targetState = if (action == DownloadActionType.Pause) DownloadState.IsPaused else DownloadState.IsStopped
+            liveStates[id] = targetState
+
+            val updatedProgress = downloadInfoMutex.withLock {
+                downloadProgress[id]?.apply {
+                    state = targetState
+                    lastUpdatedMs = System.currentTimeMillis()
+                    downloadProgressChanged.invoke(Pair(id, this))
+                }
+            }
+            if (updatedProgress != null) {
+                ioSafe {
+                    val dao = com.lagradost.quicknovel.db.AppDatabase.getDatabase(context ?: return@ioSafe).novelDao()
+                    dao.updateDownloadProgress(id, targetState.ordinal, updatedProgress.progress, updatedProgress.total)
+                }
+            }
+
+            if (hasLiveCoroutine) {
+                pendingActionMutex.withLock {
+                    pendingAction[id] = action
+                }
+            } else {
+                // Cancel any orphaned/stuck WorkManager job when coroutine isn't live
+                context?.let { ctx ->
+                    androidx.work.WorkManager.getInstance(ctx)
+                        .cancelUniqueWork("${DownloadFileWorkManager.ID_DOWNLOAD}_$id")
+                }
+            }
+            return
+        }
+
         if (!isActive && action != DownloadActionType.Resume) {
             return
         }
 
-        // If the coroutine is dead (crash/kill/stopped), a Resume action should restart the download
-        // from where it left off, rather than writing to pendingAction that nobody is reading.
         if (action == DownloadActionType.Resume && !hasLiveCoroutine) {
-            android.util.Log.d("DownloadRetry", "Resuming novel $id from force-close")
-            val data = downloadInfoMutex.withLock { downloadData[id] } ?: return
-            val progressState = downloadInfoMutex.withLock {
-                downloadProgress[id]?.apply {
-                    state = DownloadState.IsDownloading
-                    downloadProgressChanged.invoke(Pair(id, this))
-                }
+            android.util.Log.d("DownloadRetry", "Resuming novel $id from stopped/orphaned state")
+            val ctx = context ?: return
+            val dao = com.lagradost.quicknovel.db.AppDatabase.getDatabase(ctx).novelDao()
+            val dbNovel = dao.getById(id)
+            val data = downloadInfoMutex.withLock { downloadData[id] } ?: dbNovel?.let {
+                DownloadFragment.DownloadData(
+                    source = it.source,
+                    name = it.name,
+                    author = it.author,
+                    posterUrl = it.posterUrl,
+                    rating = it.rating,
+                    peopleVoted = it.peopleVoted,
+                    views = it.views,
+                    synopsis = it.synopsis,
+                    tags = it.tags,
+                    apiName = it.apiName,
+                    lastUpdated = it.lastUpdated,
+                    lastDownloaded = it.lastDownloaded,
+                    filePath = it.filePath,
+                    formatType = it.formatType,
+                    hash = it.hash,
+                    bookmarkType = it.bookmarkType
+                )
             } ?: return
 
-            // Update database state as well to maintain SSOT synchronization
-            ioSafe {
-                val dao = com.lagradost.quicknovel.db.AppDatabase.getDatabase(context ?: return@ioSafe).novelDao()
-                dao.updateDownloadProgress(id, DownloadState.IsDownloading.ordinal, progressState.progress, progressState.total)
+            val progressState = downloadInfoMutex.withLock {
+                val cur = downloadProgress[id] ?: DownloadProgressState(
+                    state = DownloadState.IsPending,
+                    progress = dbNovel?.downloadProgress ?: 0L,
+                    total = dbNovel?.downloadTotal ?: 0L,
+                    downloaded = dbNovel?.downloadProgress ?: 0L,
+                    lastUpdatedMs = System.currentTimeMillis(),
+                    etaMs = null
+                )
+                cur.apply {
+                    state = DownloadState.IsPending
+                    lastUpdatedMs = System.currentTimeMillis()
+                    downloadProgress[id] = this
+                    downloadProgressChanged.invoke(Pair(id, this))
+                }
             }
 
-            // Small delay to let the UI settle
-            delay(300)
+            dao.updateDownloadProgress(id, DownloadState.IsPending.ordinal, progressState.progress, progressState.total)
 
-            val card = com.lagradost.quicknovel.ui.download.DownloadFragment.DownloadDataLoaded(
+            val card = DownloadFragment.DownloadDataLoaded(
                 source = data.source,
                 name = data.name,
                 author = data.author,
@@ -1629,7 +1724,7 @@ object BookDownloader2 {
                 downloadedCount = progressState.downloaded,
                 downloadedTotal = progressState.total,
                 ETA = "",
-                state = DownloadState.IsDownloading,
+                state = DownloadState.IsPending,
                 id = id,
                 generating = false,
                 lastUpdated = data.lastUpdated,
@@ -1639,12 +1734,13 @@ object BookDownloader2 {
                 hash = data.hash,
                 bookmarkType = data.bookmarkType
             )
-            DownloadFileWorkManager.download(card, context ?: return)
+            DownloadFileWorkManager.download(card, ctx)
             return
         }
 
-        // Normal path: if isActive and has a live coroutine, add to pendingAction
-        if (isActive && hasLiveCoroutine) {
+        // Normal path: if has a live coroutine, add to pendingAction
+        if (hasLiveCoroutine) {
+            liveStates[id] = DownloadState.IsDownloading
             pendingActionMutex.withLock {
                 pendingAction[id] = action
             }
@@ -1809,10 +1905,13 @@ object BookDownloader2 {
             return
         }
 
-        currentDownloadsMutex.withLock {
-            if (currentDownloads.contains(card.id)) {
-                return
+        val isLive = currentDownloadsMutex.withLock { currentDownloads.contains(card.id) }
+        if (isLive) {
+            val isPaused = downloadInfoMutex.withLock { downloadProgress[card.id]?.state == DownloadState.IsPaused }
+            if (isPaused) {
+                addPendingActionAsync(card.id, DownloadActionType.Resume)
             }
+            return
         }
 
         // set pending before download
@@ -1866,6 +1965,7 @@ object BookDownloader2 {
                 }
             } else {
                 // failed to get, but not inside download function, so fail here
+                val errorMsg = (data as? com.lagradost.quicknovel.mvvm.Resource.Failure)?.errorString
                 downloadInfoMutex.withLock {
                     downloadProgress[card.id]?.apply {
                         state = DownloadState.IsFailed
@@ -1873,9 +1973,29 @@ object BookDownloader2 {
                         downloadProgressChanged.invoke(card.id to this)
                     }
                 }
+                context?.let { ctx ->
+                    com.lagradost.quicknovel.db.AppDatabase.getDatabase(ctx).novelDao()
+                        .updateDownloadProgress(card.id, DownloadState.IsFailed.ordinal, card.downloadedCount, card.downloadedTotal)
+                }
+                if (!errorMsg.isNullOrBlank()) {
+                    main { showToast(errorMsg, Toast.LENGTH_LONG) }
+                }
             }
         } catch (t: Throwable) {
             logError(t)
+            downloadInfoMutex.withLock {
+                downloadProgress[card.id]?.apply {
+                    state = DownloadState.IsFailed
+                    lastUpdatedMs = System.currentTimeMillis()
+                    downloadProgressChanged.invoke(card.id to this)
+                }
+            }
+            context?.let { ctx ->
+                try {
+                    com.lagradost.quicknovel.db.AppDatabase.getDatabase(ctx).novelDao()
+                        .updateDownloadProgress(card.id, DownloadState.IsFailed.ordinal, card.downloadedCount, card.downloadedTotal)
+                } catch (_: Throwable) {}
+            }
         }
     }
 
@@ -2232,6 +2352,7 @@ object BookDownloader2 {
             val pagesPerChapter = 10
             val totalPages = document.numberOfPages
             var currentState = DownloadState.IsDownloading
+            liveStates[id] = currentState
             //to get text from pdf pages
             val stripper = PDFTextStripperByArea()
             //to create content of the chapter
@@ -2538,6 +2659,7 @@ object BookDownloader2 {
                 )
             }
         } finally {
+            liveStates.remove(id)
             currentDownloadsMutex.withLock {
                 currentDownloads -= id
             }
@@ -2587,6 +2709,7 @@ object BookDownloader2 {
                 // consume any action and wait until not paused
                 run {
                     var currentState = DownloadState.IsDownloading
+            liveStates[id] = currentState
                     while (true) {
                         when (consumeAction(id)) {
                             DownloadActionType.Pause -> {
@@ -2673,6 +2796,7 @@ object BookDownloader2 {
 
                         run {
                             var currentState = DownloadState.IsDownloading
+            liveStates[id] = currentState
                             while (true) {
                                 when (consumeAction(id)) {
                                     DownloadActionType.Pause -> DownloadState.IsPaused
@@ -2751,6 +2875,7 @@ object BookDownloader2 {
                 )
             }
         } finally {
+            liveStates.remove(id)
             currentDownloadsMutex.withLock {
                 currentDownloads -= id
             }
@@ -2837,6 +2962,7 @@ object BookDownloader2 {
 
             // 2. download the text files
             var currentState = DownloadState.IsDownloading
+            liveStates[id] = currentState
             val timePerLoadMs = java.util.concurrent.atomic.AtomicReference(1000.0)
             val sweetSpotKey = "adaptive_download_sweet_spot_${BookDownloader2Helper.sanitizeFilename(api.name)}"
             val resolvedSpot = com.lagradost.quicknovel.util.SharedSweetSpotManager.resolveInitialSpot(
@@ -2877,6 +3003,7 @@ object BookDownloader2 {
                                 createNotification(id, load, progressState)
                             }
                             currentState = newState
+                            liveStates[id] = newState
                         }
                         if (currentState != DownloadState.IsPaused) {
                             break
@@ -2916,6 +3043,10 @@ object BookDownloader2 {
                                         if (adaptiveController.onError()) {
                                             android.util.Log.d("AdaptiveDownload", "[${api.name}] backoff: ${adaptiveController.summary()}")
                                         }
+                                    },
+                                    shouldAbort = {
+                                        val s = liveStates[id]
+                                        s == DownloadState.IsPaused || s == DownloadState.IsStopped
                                     }
                                 )
 
@@ -3009,6 +3140,7 @@ object BookDownloader2 {
             }
             logError(t)
         } finally {
+            liveStates.remove(id)
             currentDownloadsMutex.withLock {
                 currentDownloads -= id
             }
@@ -3037,6 +3169,7 @@ object BookDownloader2 {
         try {
             downloadImage(load, sApiName, sAuthor, sName, filesDir)
             var currentState = DownloadState.IsDownloading
+            liveStates[id] = currentState
             val sweetSpotKey = "adaptive_download_sweet_spot_${BookDownloader2Helper.sanitizeFilename(api.name)}"
             val resolvedSpot = com.lagradost.quicknovel.util.SharedSweetSpotManager.resolveInitialSpot(
                 api.name,
@@ -3069,6 +3202,7 @@ object BookDownloader2 {
                                 createNotification(id, load, progressState)
                             }
                             currentState = newState
+                            liveStates[id] = newState
                         }
                         if (currentState != DownloadState.IsPaused) break
                         delay(200)
@@ -3095,6 +3229,10 @@ object BookDownloader2 {
                                     if (adaptiveController.onError()) {
                                         android.util.Log.d("AdaptiveDownload", "[${api.name}] batch backoff: ${adaptiveController.summary()}")
                                     }
+                                },
+                                shouldAbort = {
+                                    val s = liveStates[id]
+                                    s == DownloadState.IsPaused || s == DownloadState.IsStopped
                                 }
                             )
                             if (hasDownloadedChapter) {
@@ -3160,6 +3298,7 @@ object BookDownloader2 {
             }
             logError(t)
         } finally {
+            liveStates.remove(id)
             currentDownloadsMutex.withLock { currentDownloads -= id }
         }
     }

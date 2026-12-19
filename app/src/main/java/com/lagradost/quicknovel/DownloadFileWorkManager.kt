@@ -102,22 +102,18 @@ class DownloadFileWorkManager(val context: Context, private val workerParams: Wo
             val builder = Data.Builder()
                 .putString(ID, ID_DOWNLOAD)
 
-            var serialized = false
+            // Always store in-memory reference for same-process speed & reliability,
+            // plus JSON when small enough to survive process death.
+            builder.putInt(DATA, insertWork(data))
             try {
                 val json = mapper.writeValueAsString(data)
                 // Limit is 10KB. We check if it's safe to pass via Data bundle.
                 if (json.length < 9000) {
                     builder.putString(JSON_DATA, json)
                     builder.putString(TYPE_DATA, data::class.java.name)
-                    serialized = true
                 }
             } catch (e: Exception) {
                 Log.e("DownloadWork", "Failed to serialize work data", e)
-            }
-
-            if (!serialized) {
-                // Fallback to in-memory if too large or fails (less reliable on restart)
-                builder.putInt(DATA, insertWork(data))
             }
 
             (WorkManager.getInstance(context)).enqueueUniqueWork(
@@ -168,22 +164,23 @@ class DownloadFileWorkManager(val context: Context, private val workerParams: Wo
                 val jsonData = this.workerParams.inputData.getString(JSON_DATA)
                 val typeData = this.workerParams.inputData.getString(TYPE_DATA)
                 
-                val data: Any? = if (jsonData != null && typeData != null) {
-                    try {
-                        when (typeData) {
-                            DownloadBatch::class.java.name -> mapper.readValue<DownloadBatch>(jsonData)
-                            StreamResponse::class.java.name -> mapper.readValue<StreamResponse>(jsonData)
-                            EpubResponse::class.java.name -> mapper.readValue<EpubResponse>(jsonData)
-                            DownloadFragment.DownloadDataLoaded::class.java.name -> mapper.readValue<DownloadFragment.DownloadDataLoaded>(jsonData)
-                            else -> popWork(this.workerParams.inputData.getInt(DATA, -1))
+                val data: Any? = popWork(this.workerParams.inputData.getInt(DATA, -1))
+                    ?: if (jsonData != null && typeData != null) {
+                        try {
+                            when (typeData) {
+                                DownloadBatch::class.java.name -> mapper.readValue<DownloadBatch>(jsonData)
+                                StreamResponse::class.java.name -> mapper.readValue<StreamResponse>(jsonData)
+                                EpubResponse::class.java.name -> mapper.readValue<EpubResponse>(jsonData)
+                                DownloadFragment.DownloadDataLoaded::class.java.name -> mapper.readValue<DownloadFragment.DownloadDataLoaded>(jsonData)
+                                else -> null
+                            }
+                        } catch (e: Exception) {
+                            Log.e("DownloadWork", "Failed to deserialize work data ($typeData)", e)
+                            null
                         }
-                    } catch (e: Exception) {
-                        Log.e("DownloadWork", "Failed to deserialize work data", e)
-                        popWork(this.workerParams.inputData.getInt(DATA, -1))
+                    } else {
+                        null
                     }
-                } else {
-                    popWork(this.workerParams.inputData.getInt(DATA, -1))
-                }
 
                 when (data) {
                     is DownloadBatch -> {

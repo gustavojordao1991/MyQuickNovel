@@ -279,7 +279,7 @@ class DownloadViewModel : ViewModel() {
     }
 
     fun resume(card: DownloadFragment.DownloadDataLoaded) {
-        BookDownloader2.addPendingAction(card.id, DownloadActionType.Resume)
+        BookDownloader2.resumeCard(card)
     }
 
     fun load(card: ResultCached) {

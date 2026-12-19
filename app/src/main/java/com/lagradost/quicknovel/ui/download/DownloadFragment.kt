@@ -78,7 +78,9 @@ class DownloadFragment : Fragment() {
         val readCount: Int,
         val downloadedCount: Long,
         val downloadedTotal: Long,
-        val ETA: String,
+        @param:com.fasterxml.jackson.annotation.JsonProperty("ETA")
+        @get:com.fasterxml.jackson.annotation.JsonProperty("ETA")
+        val ETA: String = "",
         val state: DownloadState,
         val id: Int,
         val generating: Boolean,
@@ -89,6 +91,7 @@ class DownloadFragment : Fragment() {
         val hash: String? = null,
         val bookmarkType: Int? = null,
     ) {
+        @get:com.fasterxml.jackson.annotation.JsonIgnore
         val image by lazy {
             if(isImported) {
                 val bitmap = BookDownloader2Helper.getCachedBitmap(activity, apiName, author, name)
@@ -99,6 +102,7 @@ class DownloadFragment : Fragment() {
             img(posterUrl)
         }
 
+        @get:com.fasterxml.jackson.annotation.JsonIgnore
         val isImported: Boolean get() = (apiName == IMPORT_SOURCE || apiName == IMPORT_SOURCE_PDF)
     }
 
