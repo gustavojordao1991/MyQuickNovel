@@ -462,32 +462,33 @@ class ResultViewModel : ViewModel() {
      *  else => download
      * */
     fun downloadOrPause() = viewModelScope.launchSafe {
+        val actionToRun: String
+        val targetId: Int
+        val currentLoad: LoadResponse
         loadMutex.withLock {
             if (!hasLoaded) return@launchSafe
-
-            BookDownloader2.downloadInfoMutex.withLock {
-                downloadProgress[loadId]?.let { downloadState ->
-                    when (downloadState.state) {
-                        DownloadState.IsPaused, DownloadState.IsStopped, DownloadState.IsFailed -> BookDownloader2.addPendingAction(
-                            loadId,
-                            DownloadActionType.Resume
-                        )
-
-                        DownloadState.IsDownloading -> BookDownloader2.addPendingAction(
-                            loadId,
-                            DownloadActionType.Pause
-                        )
-
-                        DownloadState.IsDone, DownloadState.IsPending -> {
-
-                        }
-
-                        else -> BookDownloader2.download(load, context ?: return@launchSafe)
-                    }
-                } ?: run {
-                    BookDownloader2.download(load, context ?: return@launchSafe)
-                }
+            targetId = loadId
+            currentLoad = load
+            val state = BookDownloader2.downloadInfoMutex.withLock {
+                downloadProgress[targetId]?.state
             }
+            val isLive = BookDownloader2.currentDownloadsMutex.withLock {
+                BookDownloader2.currentDownloads.contains(targetId)
+            }
+            actionToRun = when (state) {
+                DownloadState.IsPaused, DownloadState.IsStopped -> "resume"
+                DownloadState.IsFailed -> "download"
+                DownloadState.IsDownloading -> "pause"
+                DownloadState.IsPending -> if (isLive) "none" else "download"
+                DownloadState.IsDone -> "none"
+                else -> "download"
+            }
+        }
+        val ctx = context ?: return@launchSafe
+        when (actionToRun) {
+            "resume" -> BookDownloader2.addPendingAction(targetId, DownloadActionType.Resume)
+            "pause" -> BookDownloader2.addPendingAction(targetId, DownloadActionType.Pause)
+            "download" -> BookDownloader2.download(currentLoad, ctx)
         }
     }
 

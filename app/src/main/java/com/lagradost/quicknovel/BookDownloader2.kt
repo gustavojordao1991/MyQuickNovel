@@ -710,11 +710,10 @@ object BookDownloader2Helper {
                 }
                 return@withContext true
             } else {
-                // Report attempt error immediately so the adaptive controller can back off
+                // Report attempt error immediately so the adaptive controller can evaluate error rate
                 onAttemptError?.invoke()
-                // Fix: Exponential backoff on failure — 2s, 4s, 8s, 16s, 32s (capped).
-                // Slice sleep so Pause/Stop aborts retries promptly.
-                val backoffMs = minOf(2000L * (1L shl i), 32000L)
+                // Short exponential backoff (0.5s, 1s, 2s, 4s, 8s) sliced so Pause/Stop aborts promptly.
+                val backoffMs = minOf(500L * (1L shl i), 8000L)
                 var slept = 0L
                 while (slept < backoffMs) {
                     if (shouldAbort?.invoke() == true) {
@@ -1579,6 +1578,9 @@ object BookDownloader2 {
     private val pendingAction: HashMap<Int, DownloadActionType> = hashMapOf()
     private val liveStates = java.util.concurrent.ConcurrentHashMap<Int, DownloadState>()
 
+    fun resolveJobState(liveState: DownloadState?, currentState: DownloadState): DownloadState =
+        liveState ?: currentState
+
     fun addPendingAction(id: Int, action: DownloadActionType) = ioSafe {
         addPendingActionAsync(id, action)
     }
@@ -1738,14 +1740,27 @@ object BookDownloader2 {
             return
         }
 
-        // Normal path: if has a live coroutine, add to pendingAction
+        // Normal path: if has a live coroutine, update UI/Room immediately and queue action
         if (hasLiveCoroutine) {
             liveStates[id] = DownloadState.IsDownloading
+            if (action == DownloadActionType.Resume) {
+                val updatedProgress = downloadInfoMutex.withLock {
+                    downloadProgress[id]?.apply {
+                        state = DownloadState.IsDownloading
+                        lastUpdatedMs = System.currentTimeMillis()
+                        downloadProgressChanged.invoke(Pair(id, this))
+                    }
+                }
+                if (updatedProgress != null) {
+                    ioSafe {
+                        val dao = com.lagradost.quicknovel.db.AppDatabase.getDatabase(context ?: return@ioSafe).novelDao()
+                        dao.updateDownloadProgress(id, DownloadState.IsDownloading.ordinal, updatedProgress.progress, updatedProgress.total)
+                    }
+                }
+                android.util.Log.d("DownloadRetry", "Queued Resume for live download $id")
+            }
             pendingActionMutex.withLock {
                 pendingAction[id] = action
-            }
-            if (action == DownloadActionType.Resume) {
-                android.util.Log.d("DownloadRetry", "Queued Resume for live download $id")
             }
         }
     }
@@ -1925,7 +1940,24 @@ object BookDownloader2 {
 
         try {
             val api = getApiFromName(card.apiName)
-            val data = api.load(card.source, allowCache = false)
+            var data = api.load(card.source, allowCache = true)
+            val retryDelays = longArrayOf(5_000L, 10_000L, 20_000L)
+            var attempt = 0
+            while (data !is com.lagradost.quicknovel.mvvm.Resource.Success && attempt < retryDelays.size) {
+                if (liveStates[card.id] == DownloadState.IsPaused || liveStates[card.id] == DownloadState.IsStopped) {
+                    return
+                }
+                val wait = retryDelays[attempt]
+                android.util.Log.d("DownloadRetry", "api.load failed for ${card.name}, retrying in ${wait}ms (attempt ${attempt + 1}/${retryDelays.size})")
+                var slept = 0L
+                while (slept < wait) {
+                    if (liveStates[card.id] == DownloadState.IsPaused || liveStates[card.id] == DownloadState.IsStopped) return
+                    delay(minOf(250L, wait - slept))
+                    slept += 250L
+                }
+                data = api.load(card.source, allowCache = false)
+                attempt++
+            }
 
             if (data is com.lagradost.quicknovel.mvvm.Resource.Success) {
                 val res = data.value
@@ -3029,9 +3061,34 @@ object BookDownloader2 {
                         }
                     }
 
+                    // React immediately if Pause/Stop was pressed while acquiring/waiting.
+                    while (true) {
+                        val live = liveStates[id]
+                        if (live == DownloadState.IsStopped) {
+                            currentState = DownloadState.IsStopped
+                            break
+                        }
+                        if (live == DownloadState.IsPaused) {
+                            currentState = DownloadState.IsPaused
+                            delay(200)
+                            continue
+                        }
+                        currentState = DownloadState.IsDownloading
+                        break
+                    }
+                    if (currentState == DownloadState.IsStopped) break
+
+                    adaptiveController.awaitCooldown {
+                        val s = liveStates[id]
+                        s == DownloadState.IsPaused || s == DownloadState.IsStopped
+                    }
+                    if (liveStates[id] == DownloadState.IsStopped) break
+                    if (liveStates[id] == DownloadState.IsPaused) continue
+
                     adaptiveController.acquireSlot()
 
                     jobs.add(launch(Dispatchers.IO) {
+                        var courtesyWaitMs = 0L
                         try {
                             val beforeDownloadTime = System.currentTimeMillis()
                             val hasDownloadedChapter =
@@ -3057,30 +3114,19 @@ object BookDownloader2 {
                                     setKey(sweetSpotKey, adaptiveController.bestStableSpot)
                                     android.util.Log.d("AdaptiveDownload", "[${api.name}] ramp: ${adaptiveController.summary()}")
                                 }
-                                val waitMs = maxOf(adaptiveController.currentDelayMs, api.rateLimitTime)
-                                if (waitMs > 0L) {
-                                    delay(waitMs)
-                                }
+                                courtesyWaitMs = maxOf(adaptiveController.currentDelayMs, api.rateLimitTime)
                             } else {
-                                // Fix: Skip the failed chapter and continue — one bad chapter should
-                                // not abort the entire download of a 2000-chapter novel.
                                 failedChapters.incrementAndGet()
                                 val currentFails = consecutiveFailures.incrementAndGet()
                                 if (currentFails >= 10 && autoPaused.compareAndSet(false, true)) {
-                                    // Persistent failures: auto-pause to prevent heavy loops and notify the user
-                                    addPendingActionAsync(id, DownloadActionType.Pause)
-                                    main {
-                                        showToast("Download paused: Server is rate-limiting or blocking requests. Please try again later.", Toast.LENGTH_LONG)
-                                    }
+                                    // Auto-cooldown (30s) and resume at bestStableSpot instead of manual pause.
+                                    android.util.Log.w("AdaptiveDownload", "[${api.name}] 10 consecutive failures -> auto-cooldown 30s")
+                                    adaptiveController.triggerGlobalCooldown(30_000L)
+                                    adaptiveController.resetToBestStableSpot()
+                                    consecutiveFailures.set(0)
+                                    autoPaused.set(false)
                                 }
                             }
-
-                            val processedItems = index - range.start +
-                                    if (hasDownloadedChapter) {
-                                        1
-                                    } else {
-                                        0
-                                    }
 
                             val afterDownloadTime = System.currentTimeMillis()
                             val curTime = timePerLoadMs.get()
@@ -3091,13 +3137,16 @@ object BookDownloader2 {
                                     this.progress = index.toLong() + 1L
                                 }
                                 this.downloaded = downloadedTotal.get() + alreadyDownloaded
-                                state = currentState
+                                state = resolveJobState(liveStates[id], currentState)
                                 etaMs = (timePerLoadMs.get() * (range.endInclusive - index)).toLong()
                             }?.let { progressState ->
                                 createNotification(id, load, progressState)
                             }
                         } finally {
                             adaptiveController.releaseSlot()
+                        }
+                        if (courtesyWaitMs > 0L) {
+                            delay(courtesyWaitMs)
                         }
                     })
                 }
@@ -3217,9 +3266,33 @@ object BookDownloader2 {
                         continue
                     }
 
+                    while (true) {
+                        val live = liveStates[id]
+                        if (live == DownloadState.IsStopped) {
+                            currentState = DownloadState.IsStopped
+                            break
+                        }
+                        if (live == DownloadState.IsPaused) {
+                            currentState = DownloadState.IsPaused
+                            delay(200)
+                            continue
+                        }
+                        currentState = DownloadState.IsDownloading
+                        break
+                    }
+                    if (currentState == DownloadState.IsStopped) break
+
+                    adaptiveController.awaitCooldown {
+                        val s = liveStates[id]
+                        s == DownloadState.IsPaused || s == DownloadState.IsStopped
+                    }
+                    if (liveStates[id] == DownloadState.IsStopped) break
+                    if (liveStates[id] == DownloadState.IsPaused) continue
+
                     adaptiveController.acquireSlot()
 
                     jobs.add(launch(Dispatchers.IO) {
+                        var courtesyWaitMs = 0L
                         try {
                             val hasDownloadedChapter = BookDownloader2Helper.downloadIndividualChapter(
                                 filepath,
@@ -3242,17 +3315,16 @@ object BookDownloader2 {
                                     setKey(sweetSpotKey, adaptiveController.bestStableSpot)
                                     android.util.Log.d("AdaptiveDownload", "[${api.name}] batch ramp: ${adaptiveController.summary()}")
                                 }
-                                val waitMs = maxOf(adaptiveController.currentDelayMs, api.rateLimitTime)
-                                if (waitMs > 0L) delay(waitMs)
+                                courtesyWaitMs = maxOf(adaptiveController.currentDelayMs, api.rateLimitTime)
                             } else {
-                                // Skip the failed chapter; do not abort the batch download.
                                 failedChapters.incrementAndGet()
                                 val currentFails = consecutiveFailures.incrementAndGet()
                                 if (currentFails >= 10 && autoPaused.compareAndSet(false, true)) {
-                                    addPendingActionAsync(id, DownloadActionType.Pause)
-                                    main {
-                                        showToast("Download paused: Server is rate-limiting or blocking requests. Please try again later.", Toast.LENGTH_LONG)
-                                    }
+                                    android.util.Log.w("AdaptiveDownload", "[${api.name}] batch 10 consecutive failures -> auto-cooldown 30s")
+                                    adaptiveController.triggerGlobalCooldown(30_000L)
+                                    adaptiveController.resetToBestStableSpot()
+                                    consecutiveFailures.set(0)
+                                    autoPaused.set(false)
                                 }
                             }
 
@@ -3261,13 +3333,14 @@ object BookDownloader2 {
                                     this.progress = indexInBatch.toLong() + 1L
                                 }
                                 this.downloaded = downloadedTotal.get()
-                                this.state = currentState
+                                this.state = resolveJobState(liveStates[id], currentState)
                             }?.let { progressState ->
                                 createNotification(id, load, progressState)
                             }
                         } finally {
                             adaptiveController.releaseSlot()
                         }
+                        if (courtesyWaitMs > 0L) delay(courtesyWaitMs)
                     })
                 }
                 jobs.forEach { it.join() }

@@ -23,26 +23,24 @@ class AdaptiveDownloadControllerTest {
     }
 
     @Test
-    fun reducesDelayProportionallyThenIncreasesConcurrency() = runTest {
+    fun ignoresIsolatedErrorWithoutResettingRecovery() = runTest {
+        var fakeTime = 1_000L
         val controller = AdaptiveDownloadController(
             initialConcurrency = 8,
-            initialDelayMs = 1200L,
-            successesToRamp = 2,
+            initialDelayMs = 150L,
+            successesToRamp = 10,
+            timeProvider = { fakeTime },
         )
 
-        // High delay (>300ms) drops proportionally by 25%
-        repeat(2) { controller.onSuccess() }
-        assertEquals(900L, controller.currentDelayMs)
-
-        // Keep ramping down to the safe floor of 80ms
-        repeat(40) { controller.onSuccess() }
-        assertEquals(80L, controller.currentDelayMs)
-        assertTrue("Expected concurrency to climb above 8, got ${controller.currentConcurrency}", controller.currentConcurrency > 8)
-        assertTrue("Expected concurrency <= 12, got ${controller.currentConcurrency}", controller.currentConcurrency <= 12)
+        repeat(6) { controller.onSuccess() }
+        // 1 isolated error out of 7 attempts (~14% < 30%): must NOT back off
+        assertFalse(controller.onError())
+        assertEquals(8, controller.currentConcurrency)
+        assertEquals(150L, controller.currentDelayMs)
     }
 
     @Test
-    fun backsOffWithoutCollapsingSoftCapAndRespectsCooldown() = runTest {
+    fun backsOffOnHighErrorRateAndRespectsCooldown() = runTest {
         var fakeTime = 1_000L
         val controller = AdaptiveDownloadController(
             initialConcurrency = 12,
@@ -51,28 +49,28 @@ class AdaptiveDownloadControllerTest {
             timeProvider = { fakeTime },
         )
 
+        // 3 consecutive errors trigger backoff
+        assertFalse(controller.onError())
+        assertFalse(controller.onError())
         assertTrue(controller.onError())
-        // Eases immediately to 9 (x0.75), while softCap stays at 11 (one below failure point)
-        assertEquals(9, controller.currentConcurrency)
+        assertEquals(10, controller.currentConcurrency) // floor(12 * 0.85) = 10
         assertEquals(11, controller.softCapConcurrency)
-        assertEquals(250L, controller.currentDelayMs)
+        assertEquals(200L, controller.currentDelayMs)
+        assertTrue(controller.globalCooldownUntilMs > fakeTime)
 
         // Within 5s cooldown: ignores burst errors
         fakeTime += 2_000L
         assertFalse(controller.onError())
-        assertEquals(9, controller.currentConcurrency)
-        assertEquals(11, controller.softCapConcurrency)
+        assertEquals(10, controller.currentConcurrency)
 
         // After 5s cooldown: backs off again
         fakeTime += 4_000L
         assertTrue(controller.onError())
-        assertEquals(6, controller.currentConcurrency)
-        assertEquals(8, controller.softCapConcurrency)
-        assertEquals(400L, controller.currentDelayMs)
+        assertTrue(controller.currentConcurrency <= 10)
     }
 
     @Test
-    fun neverOverwritesBestStableSpotOnError() = runTest {
+    fun returnsToBestStableSpotAfterCleanStreak() = runTest {
         var fakeTime = 1_000L
         val controller = AdaptiveDownloadController(
             initialConcurrency = 10,
@@ -85,11 +83,28 @@ class AdaptiveDownloadControllerTest {
         assertEquals(11, controller.bestStableSpot.concurrency)
         assertEquals(80L, controller.bestStableSpot.delayMs)
 
-        // Error drops currentConcurrency, but bestStableSpot remains intact
+        // Trigger backoff with 3 consecutive errors
         controller.onError()
-        assertEquals(8, controller.currentConcurrency)
-        assertEquals(11, controller.bestStableSpot.concurrency)
-        assertEquals(80L, controller.bestStableSpot.delayMs)
+        controller.onError()
+        assertTrue(controller.onError())
+        assertTrue(controller.currentConcurrency < 11)
+
+        // After 10 clean successes, snaps back to bestStableSpot
+        repeat(10) { controller.onSuccess() }
+        assertEquals(11, controller.currentConcurrency)
+        assertEquals(80L, controller.currentDelayMs)
+    }
+
+    @Test
+    fun resetToBestStableSpotClearsErrorWindow() = runTest {
+        val controller = AdaptiveDownloadController(initialConcurrency = 10, initialDelayMs = 100L)
+        repeat(3) { controller.onError() }
+        assertTrue(controller.currentErrorRate() > 0.0)
+
+        controller.resetToBestStableSpot()
+        assertEquals(0.0, controller.currentErrorRate(), 0.0001)
+        assertEquals(10, controller.currentConcurrency)
+        assertEquals(100L, controller.currentDelayMs)
     }
 
     @Test
