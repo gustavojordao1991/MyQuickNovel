@@ -106,6 +106,7 @@ fun showSearchProviders(context: Context?) {
             val settings = getApiSettings()
             providersActive.clear()
             providersActive.addAll(settings)
+            com.lagradost.quicknovel.util.Apis.refreshProviders()
         }
     }
 }

@@ -90,6 +90,7 @@ fun SearchScreen(
 
     var searchQuery by rememberSaveable { mutableStateOf(viewModel.lastSearchQuery) }
     var isProviderGrid by rememberSaveable { mutableStateOf(false) }
+    var selectedSiteFilter by rememberSaveable { mutableStateOf<String?>(null) }
 
     val hasResults = searchResponse != null || currentSearch != null
 
@@ -100,14 +101,17 @@ fun SearchScreen(
                 onQueryChange = { newQuery ->
                     searchQuery = newQuery
                     if (newQuery.isEmpty()) {
+                        selectedSiteFilter = null
                         viewModel.clearSearch()
                     }
                 },
                 onSearch = { query ->
+                    selectedSiteFilter = null
                     viewModel.search(query)
                 },
                 onClear = {
                     searchQuery = ""
+                    selectedSiteFilter = null
                     viewModel.clearSearch()
                 },
                 onFilterClick = onOpenProviders,
@@ -121,17 +125,97 @@ fun SearchScreen(
                 HomeProvidersGrid(
                     apis = homeApis,
                     isGrid = isProviderGrid,
-                    onProviderClick = onProviderClick
+                    onProviderClick = onProviderClick,
+                    onFilterClick = onOpenProviders
                 )
             } else {
-                if (isAdvancedSearch) {
-                    currentSearch?.let { list ->
-                        val validList = list.map {
-                            HomePageList(
-                                it.apiName,
-                                if (it.data is Resource.Success) it.data.value else emptyList()
+                val siteEntries = currentSearch.orEmpty().map {
+                    it.apiName to (if (it.data is Resource.Success) it.data.value.size else 0)
+                }
+                val isLoadingSearch = searchResponse is Resource.Loading
+                val totalFound = siteEntries.sumOf { it.second }
+
+                if (siteEntries.isNotEmpty()) {
+                    LazyRow(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 8.dp),
+                        contentPadding = PaddingValues(horizontal = 16.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        item {
+                            FilterChip(
+                                selected = selectedSiteFilter == null,
+                                onClick = { selectedSiteFilter = null },
+                                label = { Text("Todos ($totalFound)") }
                             )
                         }
+                        items(siteEntries, key = { it.first }) { (siteName, count) ->
+                            FilterChip(
+                                selected = selectedSiteFilter == siteName,
+                                onClick = {
+                                    selectedSiteFilter = if (selectedSiteFilter == siteName) null else siteName
+                                },
+                                label = { Text("$siteName ($count)") }
+                            )
+                        }
+                    }
+                }
+
+                if (isLoadingSearch && totalFound == 0) {
+                    Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            CircularProgressIndicator()
+                            Spacer(modifier = Modifier.height(12.dp))
+                            Text(
+                                text = "Buscando...",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                } else if (!isLoadingSearch && totalFound == 0) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(horizontal = 32.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(
+                                text = "Nenhum resultado encontrado para \"$searchQuery\"",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Text(
+                                text = "Tente termos mais curtos ou abra o site diretamente na aba de busca.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Spacer(modifier = Modifier.height(16.dp))
+                            OutlinedButton(onClick = {
+                                searchQuery = ""
+                                selectedSiteFilter = null
+                                viewModel.clearSearch()
+                            }) {
+                                Text("Navegar por site")
+                            }
+                        }
+                    }
+                } else if (isAdvancedSearch) {
+                    currentSearch?.let { list ->
+                        val validList = list
+                            .filter { selectedSiteFilter == null || it.apiName == selectedSiteFilter }
+                            .map {
+                                HomePageList(
+                                    it.apiName,
+                                    if (it.data is Resource.Success) it.data.value else emptyList()
+                                )
+                            }
                         AdvancedSearchLayout(
                             providers = validList,
                             onBookClick = onBookClick,
@@ -142,8 +226,13 @@ fun SearchScreen(
                 } else {
                     searchResponse?.let { res ->
                         if (res is Resource.Success) {
+                            val filtered = if (selectedSiteFilter == null) {
+                                res.value
+                            } else {
+                                res.value.filter { it.apiName == selectedSiteFilter }
+                            }
                             StandardSearchLayout(
-                                results = res.value,
+                                results = filtered,
                                 onBookClick = onBookClick,
                                 onBookLongClick = onBookLongClick
                             )
@@ -262,30 +351,74 @@ fun PremiumSearchBar(
 fun HomeProvidersGrid(
     apis: List<MainAPI>,
     isGrid: Boolean,
-    onProviderClick: (String) -> Unit
+    onProviderClick: (String) -> Unit,
+    onFilterClick: () -> Unit = {}
 ) {
-    if (isGrid) {
-        LazyVerticalGrid(
-            columns = GridCells.Fixed(3),
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 120.dp),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+    Column(modifier = Modifier.fillMaxSize()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            items(apis, key = { it.name }) { api ->
-                ProviderCard(api = api, isGrid = true, onClick = { onProviderClick(api.name) })
-            }
+            Text(
+                text = "Navegar por site",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Text(
+                text = if (apis.size == 1) "1 site ativo" else "${apis.size} sites ativos",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
-    } else {
-        LazyVerticalGrid(
-            columns = GridCells.Fixed(2),
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 120.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            items(apis, key = { it.name }) { api ->
-                ProviderCard(api = api, isGrid = false, onClick = { onProviderClick(api.name) })
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        if (apis.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 32.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(
+                        text = "Nenhum site ativo para o idioma selecionado.",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    OutlinedButton(onClick = onFilterClick) {
+                        Text("Configurar sites")
+                    }
+                }
+            }
+        } else if (isGrid) {
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(3),
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 120.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                items(apis, key = { it.name }) { api ->
+                    ProviderCard(api = api, isGrid = true, onClick = { onProviderClick(api.name) })
+                }
+            }
+        } else {
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(2),
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 120.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                items(apis, key = { it.name }) { api ->
+                    ProviderCard(api = api, isGrid = false, onClick = { onProviderClick(api.name) })
+                }
             }
         }
     }

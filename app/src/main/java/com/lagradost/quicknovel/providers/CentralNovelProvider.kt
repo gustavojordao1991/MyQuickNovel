@@ -88,8 +88,43 @@ class CentralNovelProvider : MainAPI() {
         return HeadMainPageResponse(url, items)
     }
 
-    override suspend fun search(query: String): List<SearchResponse> {
-        val encoded = URLEncoder.encode(query.trim(), "UTF-8")
+    companion object {
+        private val SEARCH_STOPWORDS = setOf(
+            "the", "of", "a", "an", "and", "in", "on", "to", "for",
+            "o", "os", "as", "de", "do", "da", "dos", "das", "no", "na", "e", "em"
+        )
+
+        /**
+         * Builds ordered search candidates so WordPress literal search can still
+         * match titles like "Lord of Mysteries" when the user types "lord of the mysteries".
+         */
+        fun buildSearchCandidates(rawQuery: String): List<String> {
+            val cleaned = rawQuery.trim().replace(Regex("\\s+"), " ")
+            if (cleaned.isEmpty()) return emptyList()
+
+            val candidates = LinkedHashSet<String>()
+            candidates.add(cleaned)
+
+            val words = cleaned.split(" ")
+            val withoutStopwords = words.filter { it.lowercase() !in SEARCH_STOPWORDS }
+            if (withoutStopwords.isNotEmpty()) {
+                candidates.add(withoutStopwords.joinToString(" "))
+            }
+
+            if (words.size > 1) {
+                val longestKeyword = (withoutStopwords.ifEmpty { words })
+                    .maxByOrNull { it.length }
+                if (!longestKeyword.isNullOrBlank() && longestKeyword.length >= 4) {
+                    candidates.add(longestKeyword)
+                }
+            }
+
+            return candidates.toList()
+        }
+    }
+
+    private suspend fun fetchSearch(query: String): List<SearchResponse> {
+        val encoded = URLEncoder.encode(query, "UTF-8")
         val url = "$mainUrl/?s=$encoded"
         val document = app.get(url).document
 
@@ -110,6 +145,15 @@ class CentralNovelProvider : MainAPI() {
                 posterUrl = img
             }
         }
+    }
+
+    override suspend fun search(query: String): List<SearchResponse> {
+        val candidates = buildSearchCandidates(query)
+        for (candidate in candidates) {
+            val results = fetchSearch(candidate).distinctBy { it.url }
+            if (results.isNotEmpty()) return results
+        }
+        return emptyList()
     }
 
     override suspend fun load(url: String): LoadResponse {

@@ -33,6 +33,21 @@ class Apis {
         private val _isSyncing = androidx.lifecycle.MutableLiveData<Boolean>(false)
         val isSyncing: androidx.lifecycle.LiveData<Boolean> get() = _isSyncing
 
+        init {
+            // Ensure built-in providers are always warmed up in apiRepositoryCache
+            // and marked active even when no external plugins are installed.
+            for (api in internalApis) {
+                com.lagradost.quicknovel.APIRepository.providersActive.add(api.name)
+            }
+            notifyChange()
+        }
+
+        fun refreshProviders() {
+            synchronized(pluginApis) {
+                notifyChange()
+            }
+        }
+
         fun setSyncing(value: Boolean) {
             _isSyncing.postValue(value)
         }
@@ -107,9 +122,15 @@ class Apis {
         fun getActiveRepositories(): List<APIRepository> {
             val active = com.lagradost.quicknovel.APIRepository.providersActive
             return if (active.isEmpty()) {
-                apiRepositoryCache.values.toList()
+                apis.map { getApiFromName(it.name) }
             } else {
-                active.mapNotNull { name -> apiRepositoryCache[name] }
+                active.mapNotNull { name ->
+                    apiRepositoryCache[name] ?: getApiFromNameNull(name)?.let { api ->
+                        APIRepository(api).also { apiRepositoryCache[name] = it }
+                    }
+                }.ifEmpty {
+                    apis.map { getApiFromName(it.name) }
+                }
             }
         }
 
@@ -237,14 +258,26 @@ class Apis {
         fun Context.getApiProviderLangSettings(): HashSet<String> {
             val settingsManager = PreferenceManager.getDefaultSharedPreferences(this)
             val hashSet = HashSet<String>()
-            hashSet.add("en") // def is only en
+            hashSet.add("en")
+            hashSet.add("pt")
+            for (api in internalApis) {
+                hashSet.add(api.lang)
+            }
             val list = settingsManager.getStringSet(
                 this.getString(R.string.provider_lang_key),
-                hashSet.toMutableSet()
+                null
             )
 
             if (list.isNullOrEmpty()) return hashSet
-            return list.toHashSet()
+            val result = list.toHashSet()
+            // Keep built-in provider languages reachable on existing installs
+            // that saved the old "en"-only default.
+            if (result.size == 1 && result.contains("en")) {
+                for (api in internalApis) {
+                    result.add(api.lang)
+                }
+            }
+            return result
         }
     }
 }

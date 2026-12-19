@@ -14,12 +14,17 @@ import com.lagradost.quicknovel.util.ResultCached
 class HomeViewModel : ViewModel() {
     val homeApis: LiveData<List<MainAPI>> = androidx.lifecycle.MediatorLiveData<List<MainAPI>>().apply {
         addSource(Apis.apisLiveData) { apis ->
-            val langs = getApiProviderLangSettings()
-            value = apis.filter { api -> api.hasMainPage && (langs.contains(api.lang)) }
+            value = filterHomeApis(apis)
         }
         // Also initialize with current value
+        value = filterHomeApis(Apis.apis)
+    }
+
+    private fun filterHomeApis(apis: List<MainAPI>): List<MainAPI> {
+        val withMainPage = apis.filter { it.hasMainPage }
         val langs = getApiProviderLangSettings()
-        value = Apis.apis.filter { api -> api.hasMainPage && (langs.contains(api.lang)) }
+        val filtered = if (langs.isEmpty()) withMainPage else withMainPage.filter { langs.contains(it.lang) }
+        return filtered.ifEmpty { withMainPage }
     }
 
     val latestHistory: MutableLiveData<ResultCached?> = MutableLiveData(null)
