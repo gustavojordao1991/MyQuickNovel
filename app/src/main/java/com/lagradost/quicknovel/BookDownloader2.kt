@@ -594,11 +594,29 @@ object BookDownloader2Helper {
             activity.getBasePath().first ?: getDefaultDir(activity) ?: throw IOException("No file")
         val displayName = "${sanitizeFilename(name)}.epub"
         val foundFile = subDir.findFileOrThrow(displayName)
+        val uri = foundFile.uriOrThrow()
 
-        // Always open in internal reader view
-        val myIntent = Intent(activity, ReadActivity2::class.java)
-        myIntent.setDataAndType(foundFile.uriOrThrow(), "application/epub+zip")
-        activity.startActivity(myIntent)
+        val useExternal = when (openInApp) {
+            true -> false
+            false -> true
+            null -> settingsManager.getBoolean("external_epub_reader", false)
+        }
+
+        if (useExternal) {
+            val externalIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/epub+zip")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            try {
+                activity.startActivity(Intent.createChooser(externalIntent, "Abrir EPUB com..."))
+            } catch (_: android.content.ActivityNotFoundException) {
+                showToast("Nenhum app leitor de EPUB instalado.")
+            }
+        } else {
+            val myIntent = Intent(activity, ReadActivity2::class.java)
+            myIntent.setDataAndType(uri, "application/epub+zip")
+            activity.startActivity(myIntent)
+        }
     }
 
     private fun Context.getStripHtml(): Boolean {
@@ -1293,12 +1311,31 @@ object BookDownloader2 {
                     } else if (format == "epub") {
                         try {
                             val uri = androidx.core.content.FileProvider.getUriForFile(ctx, "${ctx.packageName}.provider", file)
-                            val myIntent = android.content.Intent(ctx, com.lagradost.quicknovel.ReadActivity2::class.java).apply {
-                                setDataAndType(uri, "application/epub+zip")
-                                addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            val settingsManager = PreferenceManager.getDefaultSharedPreferences(ctx)
+                            val useExternal = when (openInApp) {
+                                true -> false
+                                false -> true
+                                null -> settingsManager.getBoolean("external_epub_reader", false)
                             }
-                            myIntent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-                            ctx.startActivity(myIntent)
+                            if (useExternal) {
+                                val externalIntent = android.content.Intent(android.content.Intent.ACTION_VIEW).apply {
+                                    setDataAndType(uri, "application/epub+zip")
+                                    addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                }
+                                val chooser = android.content.Intent.createChooser(externalIntent, "Abrir EPUB com...").apply {
+                                    addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                                ctx.startActivity(chooser)
+                            } else {
+                                val myIntent = android.content.Intent(ctx, com.lagradost.quicknovel.ReadActivity2::class.java).apply {
+                                    setDataAndType(uri, "application/epub+zip")
+                                    addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                }
+                                myIntent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                                ctx.startActivity(myIntent)
+                            }
+                        } catch (_: android.content.ActivityNotFoundException) {
+                            com.lagradost.quicknovel.CommonActivity.showToast("Nenhum app leitor de EPUB instalado.")
                         } catch (e: Exception) {
                             com.lagradost.quicknovel.mvvm.logError(e)
                             com.lagradost.quicknovel.CommonActivity.showToast("Error opening reader view: ${e.message}")
@@ -2802,14 +2839,15 @@ object BookDownloader2 {
             var currentState = DownloadState.IsDownloading
             val timePerLoadMs = java.util.concurrent.atomic.AtomicReference(1000.0)
             val sweetSpotKey = "adaptive_download_sweet_spot_${BookDownloader2Helper.sanitizeFilename(api.name)}"
-            val savedSpot = com.lagradost.quicknovel.util.AdaptiveDownloadController.sanitizeSavedSpot(
+            val resolvedSpot = com.lagradost.quicknovel.util.SharedSweetSpotManager.resolveInitialSpot(
+                api.name,
                 getKey<com.lagradost.quicknovel.util.DownloadSweetSpot>(sweetSpotKey, null)
             )
             val adaptiveController = com.lagradost.quicknovel.util.AdaptiveDownloadController(
-                initialConcurrency = savedSpot.concurrency,
-                initialDelayMs = savedSpot.delayMs,
+                initialConcurrency = resolvedSpot.spot.concurrency,
+                initialDelayMs = resolvedSpot.spot.delayMs,
             )
-            android.util.Log.d("AdaptiveDownload", "[${api.name}] start: ${adaptiveController.summary()}")
+            android.util.Log.d("AdaptiveDownload", "[${api.name}] start (${resolvedSpot.source}): ${adaptiveController.summary()}")
 
             coroutineScope {
                 val jobs = mutableListOf<kotlinx.coroutines.Job>()
@@ -3000,14 +3038,15 @@ object BookDownloader2 {
             downloadImage(load, sApiName, sAuthor, sName, filesDir)
             var currentState = DownloadState.IsDownloading
             val sweetSpotKey = "adaptive_download_sweet_spot_${BookDownloader2Helper.sanitizeFilename(api.name)}"
-            val savedSpot = com.lagradost.quicknovel.util.AdaptiveDownloadController.sanitizeSavedSpot(
+            val resolvedSpot = com.lagradost.quicknovel.util.SharedSweetSpotManager.resolveInitialSpot(
+                api.name,
                 getKey<com.lagradost.quicknovel.util.DownloadSweetSpot>(sweetSpotKey, null)
             )
             val adaptiveController = com.lagradost.quicknovel.util.AdaptiveDownloadController(
-                initialConcurrency = savedSpot.concurrency,
-                initialDelayMs = savedSpot.delayMs,
+                initialConcurrency = resolvedSpot.spot.concurrency,
+                initialDelayMs = resolvedSpot.spot.delayMs,
             )
-            android.util.Log.d("AdaptiveDownload", "[${api.name}] batch start: ${adaptiveController.summary()}")
+            android.util.Log.d("AdaptiveDownload", "[${api.name}] batch start (${resolvedSpot.source}): ${adaptiveController.summary()}")
 
             coroutineScope {
                 val jobs = mutableListOf<kotlinx.coroutines.Job>()

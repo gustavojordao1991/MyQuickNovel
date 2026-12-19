@@ -62,6 +62,14 @@
         app:defaultValue="true"
         android:icon="@drawable/ic_baseline_delete_outline_24"
         app:layout="@layout/setting_tile" />
+
+    <com.lagradost.quicknovel.ui.custom.ElasticSwitchPreference
+        android:key="external_epub_reader"
+        android:title="Abrir EPUB em outro app"
+        android:summary="Abre arquivos EPUB usando um leitor externo (Moon+ Reader, ReadEra, etc.)"
+        app:defaultValue="false"
+        android:icon="@drawable/ic_baseline_open_in_new_24"
+        app:layout="@layout/setting_tile" />
     <Preference
         android:title="@string/check_for_update"
         android:key="@string/manual_check_update_key"

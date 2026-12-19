@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "updatedAt": "2026-12-19T18:57:00Z",
+  "providers": {
+    "Central Novel": {
+      "concurrency": 8,
+      "delayMs": 150,
+      "notes": "Estável sem disparar HTTP 503 no LiteSpeed",
+      "updatedAt": "2026-12-19T18:57:00Z"
+    }
+  }
+}
