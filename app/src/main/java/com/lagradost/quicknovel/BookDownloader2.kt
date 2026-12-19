@@ -642,7 +642,8 @@ object BookDownloader2Helper {
         api: APIRepository,
         data: ChapterData,
         forceReload: Boolean = false,
-        maxTries: Int = 5
+        maxTries: Int = 5,
+        onAttemptError: (suspend () -> Unit)? = null
     ): Boolean = withContext(Dispatchers.IO) {
         val rFile = File(filepath)
         if (rFile.exists() && rFile.length() > 0 && !forceReload) {
@@ -687,6 +688,8 @@ object BookDownloader2Helper {
                 }
                 return@withContext true
             } else {
+                // Report attempt error immediately so the adaptive controller can back off
+                onAttemptError?.invoke()
                 // Fix: Exponential backoff on failure — 2s, 4s, 8s, 16s, 32s (capped).
                 // Mimics human behaviour and avoids triggering server-side rate limiting.
                 val backoffMs = minOf(2000L * (1L shl i), 32000L)
@@ -2794,7 +2797,13 @@ object BookDownloader2 {
             // 2. download the text files
             var currentState = DownloadState.IsDownloading
             val timePerLoadMs = java.util.concurrent.atomic.AtomicReference(1000.0)
-            val semaphore = Semaphore(5)
+            val sweetSpotKey = "adaptive_download_sweet_spot_${BookDownloader2Helper.sanitizeFilename(api.name)}"
+            val savedSpot = getKey<com.lagradost.quicknovel.util.DownloadSweetSpot>(sweetSpotKey, null)
+            val adaptiveController = com.lagradost.quicknovel.util.AdaptiveDownloadController(
+                initialConcurrency = savedSpot?.concurrency ?: com.lagradost.quicknovel.util.AdaptiveDownloadController.DEFAULT_INITIAL_CONCURRENCY,
+                initialDelayMs = savedSpot?.delayMs ?: com.lagradost.quicknovel.util.AdaptiveDownloadController.DEFAULT_INITIAL_DELAY_MS,
+            )
+            android.util.Log.d("AdaptiveDownload", "[${api.name}] start: ${adaptiveController.summary()}")
 
             coroutineScope {
                 val jobs = mutableListOf<kotlinx.coroutines.Job>()
@@ -2845,21 +2854,34 @@ object BookDownloader2 {
                         }
                     }
 
-                    semaphore.acquire()
+                    adaptiveController.acquireSlot()
 
                     jobs.add(launch(Dispatchers.IO) {
                         try {
                             val beforeDownloadTime = System.currentTimeMillis()
                             val hasDownloadedChapter =
-                                BookDownloader2Helper.downloadIndividualChapter(filepath, api, data)
+                                BookDownloader2Helper.downloadIndividualChapter(
+                                    filepath,
+                                    api,
+                                    data,
+                                    onAttemptError = {
+                                        if (adaptiveController.onError()) {
+                                            setKey(sweetSpotKey, adaptiveController.snapshot())
+                                            android.util.Log.d("AdaptiveDownload", "[${api.name}] backoff: ${adaptiveController.summary()}")
+                                        }
+                                    }
+                                )
 
                             if (hasDownloadedChapter) {
                                 downloadedTotal.incrementAndGet()
                                 consecutiveFailures.set(0) // Reset on success!
-                                // Fix: Polite inter-chapter delay when the provider has no rate limit configured.
-                                // Avoids hammering the server and triggering anti-bot protection.
-                                if (api.rateLimitTime <= 0) {
-                                    delay(300L)
+                                if (adaptiveController.onSuccess()) {
+                                    setKey(sweetSpotKey, adaptiveController.snapshot())
+                                    android.util.Log.d("AdaptiveDownload", "[${api.name}] ramp: ${adaptiveController.summary()}")
+                                }
+                                val waitMs = maxOf(adaptiveController.currentDelayMs, api.rateLimitTime)
+                                if (waitMs > 0L) {
+                                    delay(waitMs)
                                 }
                             } else {
                                 // Fix: Skip the failed chapter and continue — one bad chapter should
@@ -2897,7 +2919,7 @@ object BookDownloader2 {
                                 createNotification(id, load, progressState)
                             }
                         } finally {
-                            semaphore.release()
+                            adaptiveController.releaseSlot()
                         }
                     })
                 }
@@ -2906,6 +2928,8 @@ object BookDownloader2 {
 
             // finally call it before changeDownload
             if (downloadedTotal.get() > 0) {
+                setKey(sweetSpotKey, adaptiveController.snapshot())
+                android.util.Log.d("AdaptiveDownload", "[${api.name}] saved sweet spot: ${adaptiveController.summary()}")
                 setSuffixData(load, api.name)
             }
 
@@ -2962,7 +2986,13 @@ object BookDownloader2 {
         try {
             downloadImage(load, sApiName, sAuthor, sName, filesDir)
             var currentState = DownloadState.IsDownloading
-            val semaphore = Semaphore(5)
+            val sweetSpotKey = "adaptive_download_sweet_spot_${BookDownloader2Helper.sanitizeFilename(api.name)}"
+            val savedSpot = getKey<com.lagradost.quicknovel.util.DownloadSweetSpot>(sweetSpotKey, null)
+            val adaptiveController = com.lagradost.quicknovel.util.AdaptiveDownloadController(
+                initialConcurrency = savedSpot?.concurrency ?: com.lagradost.quicknovel.util.AdaptiveDownloadController.DEFAULT_INITIAL_CONCURRENCY,
+                initialDelayMs = savedSpot?.delayMs ?: com.lagradost.quicknovel.util.AdaptiveDownloadController.DEFAULT_INITIAL_DELAY_MS,
+            )
+            android.util.Log.d("AdaptiveDownload", "[${api.name}] batch start: ${adaptiveController.summary()}")
 
             coroutineScope {
                 val jobs = mutableListOf<kotlinx.coroutines.Job>()
@@ -2995,16 +3025,30 @@ object BookDownloader2 {
                         continue
                     }
 
-                    semaphore.acquire()
+                    adaptiveController.acquireSlot()
 
                     jobs.add(launch(Dispatchers.IO) {
                         try {
-                            val hasDownloadedChapter = BookDownloader2Helper.downloadIndividualChapter(filepath, api, data)
+                            val hasDownloadedChapter = BookDownloader2Helper.downloadIndividualChapter(
+                                filepath,
+                                api,
+                                data,
+                                onAttemptError = {
+                                    if (adaptiveController.onError()) {
+                                        setKey(sweetSpotKey, adaptiveController.snapshot())
+                                        android.util.Log.d("AdaptiveDownload", "[${api.name}] batch backoff: ${adaptiveController.summary()}")
+                                    }
+                                }
+                            )
                             if (hasDownloadedChapter) {
                                 downloadedTotal.incrementAndGet()
                                 consecutiveFailures.set(0) // Reset on success!
-                                // Polite inter-chapter delay when no provider rate limit is configured.
-                                if (api.rateLimitTime <= 0) delay(300L)
+                                if (adaptiveController.onSuccess()) {
+                                    setKey(sweetSpotKey, adaptiveController.snapshot())
+                                    android.util.Log.d("AdaptiveDownload", "[${api.name}] batch ramp: ${adaptiveController.summary()}")
+                                }
+                                val waitMs = maxOf(adaptiveController.currentDelayMs, api.rateLimitTime)
+                                if (waitMs > 0L) delay(waitMs)
                             } else {
                                 // Skip the failed chapter; do not abort the batch download.
                                 failedChapters.incrementAndGet()
@@ -3027,14 +3071,18 @@ object BookDownloader2 {
                                 createNotification(id, load, progressState)
                             }
                         } finally {
-                            semaphore.release()
+                            adaptiveController.releaseSlot()
                         }
                     })
                 }
                 jobs.forEach { it.join() }
             }
 
-            if (downloadedTotal.get() > 0) setSuffixData(load, api.name)
+            if (downloadedTotal.get() > 0) {
+                setKey(sweetSpotKey, adaptiveController.snapshot())
+                android.util.Log.d("AdaptiveDownload", "[${api.name}] batch saved sweet spot: ${adaptiveController.summary()}")
+                setSuffixData(load, api.name)
+            }
 
             val finalState = if (downloadedTotal.get() == 0L && failedChapters.get() > 0L)
                 DownloadState.IsFailed else DownloadState.IsDone
