@@ -341,6 +341,21 @@ fun NovelTabScreen(
                             )
                         }
                     }
+
+                    OutlinedIconButton(
+                        onClick = { viewModel.exportEpub() },
+                        shape = RoundedCornerShape(28.dp),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)),
+                        colors = IconButtonDefaults.outlinedIconButtonColors(
+                            contentColor = MaterialTheme.colorScheme.primary
+                        )
+                    ) {
+                        Icon(
+                            painter = painterResource(id = R.drawable.ic_baseline_open_in_new_24),
+                            contentDescription = "Exportar EPUB",
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
                 }
 
                 val canDownload = (downloadState?.progress ?: 0) < (downloadState?.total ?: 0) || downloadState == null

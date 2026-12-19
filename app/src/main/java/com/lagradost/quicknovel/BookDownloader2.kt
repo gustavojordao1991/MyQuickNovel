@@ -580,6 +580,25 @@ object BookDownloader2Helper {
         }
     }
 
+    /**
+     * Converts file:// URIs to content:// URIs via FileProvider so Android 7.0+
+     * allows sharing EPUBs with external reader apps without FileUriExposedException.
+     */
+    fun toShareableUri(context: Context, uri: Uri): Uri {
+        if (uri.scheme == "file" && !uri.path.isNullOrBlank()) {
+            return try {
+                androidx.core.content.FileProvider.getUriForFile(
+                    context,
+                    "${context.packageName}.provider",
+                    File(uri.path!!)
+                )
+            } catch (_: Exception) {
+                uri
+            }
+        }
+        return uri
+    }
+
     @Throws
     fun openEpub(activity: Activity?, name: String, openInApp: Boolean? = null) {
         if (activity == null) throw IOException("No activity")
@@ -594,7 +613,7 @@ object BookDownloader2Helper {
             activity.getBasePath().first ?: getDefaultDir(activity) ?: throw IOException("No file")
         val displayName = "${sanitizeFilename(name)}.epub"
         val foundFile = subDir.findFileOrThrow(displayName)
-        val uri = foundFile.uriOrThrow()
+        val rawUri = foundFile.uriOrThrow()
 
         val useExternal = when (openInApp) {
             true -> false
@@ -603,19 +622,51 @@ object BookDownloader2Helper {
         }
 
         if (useExternal) {
+            val shareUri = toShareableUri(activity, rawUri)
             val externalIntent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(uri, "application/epub+zip")
+                setDataAndType(shareUri, "application/epub+zip")
+                clipData = android.content.ClipData.newRawUri(displayName, shareUri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val chooser = Intent.createChooser(externalIntent, "Abrir EPUB com...").apply {
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             try {
-                activity.startActivity(Intent.createChooser(externalIntent, "Abrir EPUB com..."))
+                activity.startActivity(chooser)
             } catch (_: android.content.ActivityNotFoundException) {
                 showToast("Nenhum app leitor de EPUB instalado.")
+            } catch (e: Exception) {
+                logError(e)
+                showToast("Erro ao abrir EPUB externamente: ${e.message}")
             }
         } else {
             val myIntent = Intent(activity, ReadActivity2::class.java)
-            myIntent.setDataAndType(uri, "application/epub+zip")
+            myIntent.setDataAndType(rawUri, "application/epub+zip")
             activity.startActivity(myIntent)
+        }
+    }
+
+    fun shareEpub(activity: Activity?, name: String) {
+        if (activity == null) return
+        try {
+            val subDir = activity.getBasePath().first ?: getDefaultDir(activity) ?: throw IOException("No file")
+            val displayName = "${sanitizeFilename(name)}.epub"
+            val foundFile = subDir.findFileOrThrow(displayName)
+            val shareUri = toShareableUri(activity, foundFile.uriOrThrow())
+            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "application/epub+zip"
+                putExtra(Intent.EXTRA_STREAM, shareUri)
+                putExtra(Intent.EXTRA_TITLE, name)
+                clipData = android.content.ClipData.newRawUri(displayName, shareUri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val chooser = Intent.createChooser(sendIntent, "Exportar / Compartilhar EPUB").apply {
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            activity.startActivity(chooser)
+        } catch (e: Exception) {
+            logError(e)
+            showToast("Erro ao exportar EPUB: ${e.message}")
         }
     }
 
@@ -1222,6 +1273,26 @@ object BookDownloader2 {
         openEpub(name, openInApp)
     }
 
+    fun exportEpub(
+        id: Int,
+        downloadedCount: Int,
+        author: String?,
+        name: String,
+        apiName: String,
+        synopsis: String?,
+    ) = ioSafe {
+        val act = activity ?: return@ioSafe
+        val hasExisting = BookDownloader2Helper.hasEpub(act, name)
+        val downloaded = getKey(DOWNLOAD_EPUB_SIZE, id.toString(), 0) ?: 0
+        if (!hasExisting || downloadedCount - downloaded != 0) {
+            BookDownloader2Helper.turnToEpub(act, author, name, apiName, synopsis)
+            setKey(DOWNLOAD_EPUB_SIZE, id.toString(), downloadedCount)
+        }
+        main {
+            BookDownloader2Helper.shareEpub(act, name)
+        }
+    }
+
     private fun readEpub(author: String?, name: String, apiName: String, synopsis: String?, openInApp: Boolean? = null) {
         val cleanTitle = name.replace("[^a-zA-Z0-9]".toRegex(), "_")
         val downloadsDir = android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS)
@@ -1332,10 +1403,11 @@ object BookDownloader2 {
                             if (useExternal) {
                                 val externalIntent = android.content.Intent(android.content.Intent.ACTION_VIEW).apply {
                                     setDataAndType(uri, "application/epub+zip")
+                                    clipData = android.content.ClipData.newRawUri(file.name, uri)
                                     addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                 }
                                 val chooser = android.content.Intent.createChooser(externalIntent, "Abrir EPUB com...").apply {
-                                    addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                 }
                                 ctx.startActivity(chooser)
                             } else {

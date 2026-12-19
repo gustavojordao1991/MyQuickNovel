@@ -408,6 +408,21 @@ class ResultViewModel : ViewModel() {
         }
     }
 
+    fun exportEpub() = viewModelScope.launchSafe {
+        loadMutex.withLock {
+            if (!hasLoaded) return@launchSafe
+            val downloadedCount = com.lagradost.quicknovel.BaseApplication.getKey<Int>(com.lagradost.quicknovel.DOWNLOAD_EPUB_SIZE, loadId.toString(), 0) ?: 0
+            BookDownloader2.exportEpub(
+                loadId,
+                downloadState.value?.progress?.toInt() ?: downloadedCount,
+                load.author,
+                load.name,
+                apiName,
+                load.synopsis
+            )
+        }
+    }
+
     private var cachedChapters: HashMap<ChapterData, Int> = hashMapOf()
 
     fun chapterIndex(chapter: ChapterData): Int? {

@@ -712,9 +712,14 @@ fun SubSettingsScreen(
                         item { PreferenceHeader("Backup & storage locations") }
 
                         item {
+                            val configuredPath = getString("download_path_pref", "")
                             ActionPreferenceCard(
                                 title = "Download path",
-                                summary = getString("download_path_pref", "Downloads/Epub"),
+                                summary = if (configuredPath.isBlank()) {
+                                    "Padrão: Android/data/.../Download/Epub (toque para escolher pasta visível)"
+                                } else {
+                                    configuredPath
+                                },
                                 iconRes = R.drawable.netflix_download,
                                 onClick = { onPreferenceClick("download_path_key") }
                             )
