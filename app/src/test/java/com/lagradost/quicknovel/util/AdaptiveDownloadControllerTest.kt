@@ -13,92 +13,94 @@ import java.util.concurrent.atomic.AtomicInteger
 class AdaptiveDownloadControllerTest {
 
     @Test
-    fun startsWithExpectedDefaults() {
+    fun startsWithSafeAntiBlockDefaults() {
         val controller = AdaptiveDownloadController()
-        assertEquals(10, controller.currentConcurrency)
+        assertEquals(8, controller.currentConcurrency)
         assertEquals(300L, controller.currentDelayMs)
-        assertEquals(20, controller.softCapConcurrency)
+        assertEquals(12, controller.maxConcurrency)
+        assertEquals(80L, controller.minDelayMs)
+        assertEquals(12, controller.softCapConcurrency)
     }
 
     @Test
-    fun reducesDelayThenIncreasesConcurrencyOnSuccessStreak() = runTest {
+    fun reducesDelayProportionallyThenIncreasesConcurrency() = runTest {
         val controller = AdaptiveDownloadController(
-            initialConcurrency = 10,
-            initialDelayMs = 100L,
-            successesToRamp = 5,
+            initialConcurrency = 8,
+            initialDelayMs = 1200L,
+            successesToRamp = 2,
         )
 
-        repeat(5) { controller.onSuccess() }
-        assertEquals(50L, controller.currentDelayMs)
-        assertEquals(10, controller.currentConcurrency)
+        // High delay (>300ms) drops proportionally by 25%
+        repeat(2) { controller.onSuccess() }
+        assertEquals(900L, controller.currentDelayMs)
 
-        repeat(5) { controller.onSuccess() }
-        assertEquals(0L, controller.currentDelayMs)
-        assertEquals(10, controller.currentConcurrency)
-
-        repeat(5) { controller.onSuccess() }
-        assertEquals(0L, controller.currentDelayMs)
-        assertEquals(11, controller.currentConcurrency)
+        // Keep ramping down to the safe floor of 80ms
+        repeat(40) { controller.onSuccess() }
+        assertEquals(80L, controller.currentDelayMs)
+        assertTrue("Expected concurrency to climb above 8, got ${controller.currentConcurrency}", controller.currentConcurrency > 8)
+        assertTrue("Expected concurrency <= 12, got ${controller.currentConcurrency}", controller.currentConcurrency <= 12)
     }
 
     @Test
-    fun backsOffOnErrorAndLowersSoftCap() = runTest {
+    fun backsOffWithoutCollapsingSoftCapAndRespectsCooldown() = runTest {
         var fakeTime = 1_000L
         val controller = AdaptiveDownloadController(
             initialConcurrency = 12,
             initialDelayMs = 100L,
-            errorCooldownMs = 1500L,
+            errorCooldownMs = 5000L,
             timeProvider = { fakeTime },
         )
 
-        val changed = controller.onError()
-        assertTrue(changed)
+        assertTrue(controller.onError())
+        // Eases immediately to 9 (x0.75), while softCap stays at 11 (one below failure point)
         assertEquals(9, controller.currentConcurrency)
+        assertEquals(11, controller.softCapConcurrency)
         assertEquals(250L, controller.currentDelayMs)
-        assertEquals(9, controller.softCapConcurrency)
 
-        // Within cooldown window: should not double-penalize the same burst
-        fakeTime += 500L
-        val changedWithinCooldown = controller.onError()
-        assertFalse(changedWithinCooldown)
-        assertEquals(9, controller.currentConcurrency)
-
-        // After cooldown window: backs off further
+        // Within 5s cooldown: ignores burst errors
         fakeTime += 2_000L
+        assertFalse(controller.onError())
+        assertEquals(9, controller.currentConcurrency)
+        assertEquals(11, controller.softCapConcurrency)
+
+        // After 5s cooldown: backs off again
+        fakeTime += 4_000L
         assertTrue(controller.onError())
         assertEquals(6, controller.currentConcurrency)
+        assertEquals(8, controller.softCapConcurrency)
         assertEquals(400L, controller.currentDelayMs)
     }
 
     @Test
-    fun respectsMinAndMaxBounds() = runTest {
-        var fakeTime = 10_000L
+    fun neverOverwritesBestStableSpotOnError() = runTest {
+        var fakeTime = 1_000L
         val controller = AdaptiveDownloadController(
-            initialConcurrency = 2,
-            initialDelayMs = 1950L,
-            minConcurrency = 2,
-            maxConcurrency = 4,
-            minDelayMs = 0L,
-            maxDelayMs = 2000L,
-            successesToRamp = 1,
-            errorCooldownMs = 0L,
+            initialConcurrency = 10,
+            initialDelayMs = 80L,
+            successesToRamp = 10,
             timeProvider = { fakeTime },
         )
 
-        controller.onError()
-        assertEquals(2, controller.currentConcurrency)
-        assertEquals(2000L, controller.currentDelayMs)
+        repeat(10) { controller.onSuccess() }
+        assertEquals(11, controller.bestStableSpot.concurrency)
+        assertEquals(80L, controller.bestStableSpot.delayMs)
 
-        val fastController = AdaptiveDownloadController(
-            initialConcurrency = 3,
-            initialDelayMs = 0L,
-            minConcurrency = 2,
-            maxConcurrency = 4,
-            successesToRamp = 1,
-        )
-        repeat(10) { fastController.onSuccess() }
-        assertEquals(4, fastController.currentConcurrency)
-        assertEquals(0L, fastController.currentDelayMs)
+        // Error drops currentConcurrency, but bestStableSpot remains intact
+        controller.onError()
+        assertEquals(8, controller.currentConcurrency)
+        assertEquals(11, controller.bestStableSpot.concurrency)
+        assertEquals(80L, controller.bestStableSpot.delayMs)
+    }
+
+    @Test
+    fun sanitizesOverlyThrottledSavedSpots() {
+        val throttled = AdaptiveDownloadController.sanitizeSavedSpot(DownloadSweetSpot(2, 2000L))
+        assertEquals(8, throttled.concurrency)
+        assertEquals(300L, throttled.delayMs)
+
+        val valid = AdaptiveDownloadController.sanitizeSavedSpot(DownloadSweetSpot(10, 120L))
+        assertEquals(10, valid.concurrency)
+        assertEquals(120L, valid.delayMs)
     }
 
     @Test
@@ -108,6 +110,7 @@ class AdaptiveDownloadControllerTest {
             initialDelayMs = 0L,
             minConcurrency = 2,
             maxConcurrency = 4,
+            minDelayMs = 0L,
         )
         val inFlight = AtomicInteger(0)
         val maxObserved = AtomicInteger(0)

@@ -130,7 +130,7 @@ class APIRepository(val api: MainAPI) {
             api.search(query) ?: throw ErrorLoadingException("No data")
         }
 
-        if (res is Resource.Success) {
+        if (res is Resource.Success && res.value.isNotEmpty()) {
             synchronized(searchCache) {
                 searchCache[q] = unixTime to res.value
             }
@@ -172,7 +172,9 @@ class APIRepository(val api: MainAPI) {
                 if ((unixTime - time) < mainPageCacheTtl) return Resource.Success(data)
             }
             val result = safeApiCall { api.loadMainPage(page, mainCategory, orderBy, tag) }
-            if (result is Resource.Success) mainPageCache[key] = unixTime to result.value
+            if (result is Resource.Success && result.value.list.isNotEmpty()) {
+                mainPageCache[key] = unixTime to result.value
+            }
             return result
         }
         return safeApiCall { api.loadMainPage(page, mainCategory, orderBy, tag) }

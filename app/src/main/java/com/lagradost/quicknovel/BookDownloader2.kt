@@ -2798,10 +2798,12 @@ object BookDownloader2 {
             var currentState = DownloadState.IsDownloading
             val timePerLoadMs = java.util.concurrent.atomic.AtomicReference(1000.0)
             val sweetSpotKey = "adaptive_download_sweet_spot_${BookDownloader2Helper.sanitizeFilename(api.name)}"
-            val savedSpot = getKey<com.lagradost.quicknovel.util.DownloadSweetSpot>(sweetSpotKey, null)
+            val savedSpot = com.lagradost.quicknovel.util.AdaptiveDownloadController.sanitizeSavedSpot(
+                getKey<com.lagradost.quicknovel.util.DownloadSweetSpot>(sweetSpotKey, null)
+            )
             val adaptiveController = com.lagradost.quicknovel.util.AdaptiveDownloadController(
-                initialConcurrency = savedSpot?.concurrency ?: com.lagradost.quicknovel.util.AdaptiveDownloadController.DEFAULT_INITIAL_CONCURRENCY,
-                initialDelayMs = savedSpot?.delayMs ?: com.lagradost.quicknovel.util.AdaptiveDownloadController.DEFAULT_INITIAL_DELAY_MS,
+                initialConcurrency = savedSpot.concurrency,
+                initialDelayMs = savedSpot.delayMs,
             )
             android.util.Log.d("AdaptiveDownload", "[${api.name}] start: ${adaptiveController.summary()}")
 
@@ -2866,7 +2868,6 @@ object BookDownloader2 {
                                     data,
                                     onAttemptError = {
                                         if (adaptiveController.onError()) {
-                                            setKey(sweetSpotKey, adaptiveController.snapshot())
                                             android.util.Log.d("AdaptiveDownload", "[${api.name}] backoff: ${adaptiveController.summary()}")
                                         }
                                     }
@@ -2876,7 +2877,7 @@ object BookDownloader2 {
                                 downloadedTotal.incrementAndGet()
                                 consecutiveFailures.set(0) // Reset on success!
                                 if (adaptiveController.onSuccess()) {
-                                    setKey(sweetSpotKey, adaptiveController.snapshot())
+                                    setKey(sweetSpotKey, adaptiveController.bestStableSpot)
                                     android.util.Log.d("AdaptiveDownload", "[${api.name}] ramp: ${adaptiveController.summary()}")
                                 }
                                 val waitMs = maxOf(adaptiveController.currentDelayMs, api.rateLimitTime)
@@ -2928,7 +2929,7 @@ object BookDownloader2 {
 
             // finally call it before changeDownload
             if (downloadedTotal.get() > 0) {
-                setKey(sweetSpotKey, adaptiveController.snapshot())
+                setKey(sweetSpotKey, adaptiveController.bestStableSpot)
                 android.util.Log.d("AdaptiveDownload", "[${api.name}] saved sweet spot: ${adaptiveController.summary()}")
                 setSuffixData(load, api.name)
             }
@@ -2987,10 +2988,12 @@ object BookDownloader2 {
             downloadImage(load, sApiName, sAuthor, sName, filesDir)
             var currentState = DownloadState.IsDownloading
             val sweetSpotKey = "adaptive_download_sweet_spot_${BookDownloader2Helper.sanitizeFilename(api.name)}"
-            val savedSpot = getKey<com.lagradost.quicknovel.util.DownloadSweetSpot>(sweetSpotKey, null)
+            val savedSpot = com.lagradost.quicknovel.util.AdaptiveDownloadController.sanitizeSavedSpot(
+                getKey<com.lagradost.quicknovel.util.DownloadSweetSpot>(sweetSpotKey, null)
+            )
             val adaptiveController = com.lagradost.quicknovel.util.AdaptiveDownloadController(
-                initialConcurrency = savedSpot?.concurrency ?: com.lagradost.quicknovel.util.AdaptiveDownloadController.DEFAULT_INITIAL_CONCURRENCY,
-                initialDelayMs = savedSpot?.delayMs ?: com.lagradost.quicknovel.util.AdaptiveDownloadController.DEFAULT_INITIAL_DELAY_MS,
+                initialConcurrency = savedSpot.concurrency,
+                initialDelayMs = savedSpot.delayMs,
             )
             android.util.Log.d("AdaptiveDownload", "[${api.name}] batch start: ${adaptiveController.summary()}")
 
@@ -3035,7 +3038,6 @@ object BookDownloader2 {
                                 data,
                                 onAttemptError = {
                                     if (adaptiveController.onError()) {
-                                        setKey(sweetSpotKey, adaptiveController.snapshot())
                                         android.util.Log.d("AdaptiveDownload", "[${api.name}] batch backoff: ${adaptiveController.summary()}")
                                     }
                                 }
@@ -3044,7 +3046,7 @@ object BookDownloader2 {
                                 downloadedTotal.incrementAndGet()
                                 consecutiveFailures.set(0) // Reset on success!
                                 if (adaptiveController.onSuccess()) {
-                                    setKey(sweetSpotKey, adaptiveController.snapshot())
+                                    setKey(sweetSpotKey, adaptiveController.bestStableSpot)
                                     android.util.Log.d("AdaptiveDownload", "[${api.name}] batch ramp: ${adaptiveController.summary()}")
                                 }
                                 val waitMs = maxOf(adaptiveController.currentDelayMs, api.rateLimitTime)
@@ -3079,7 +3081,7 @@ object BookDownloader2 {
             }
 
             if (downloadedTotal.get() > 0) {
-                setKey(sweetSpotKey, adaptiveController.snapshot())
+                setKey(sweetSpotKey, adaptiveController.bestStableSpot)
                 android.util.Log.d("AdaptiveDownload", "[${api.name}] batch saved sweet spot: ${adaptiveController.summary()}")
                 setSuffixData(load, api.name)
             }

@@ -15,15 +15,18 @@ data class DownloadSweetSpot(
 )
 
 /**
- * Thread-safe AIMD (Additive Increase, Multiplicative Decrease) controller that dynamically
- * adjusts both download concurrency (threads/coroutines in flight) and inter-chapter delay.
+ * Thread-safe AIMD (Additive Increase, Multiplicative Decrease) controller with fast
+ * proportional recovery and anti-block safety bounds:
  *
- * - Starts at [initialConcurrency] (default 10) and [initialDelayMs] (default 300ms).
- * - On sustained successes, first lowers delayMs toward [minDelayMs] (0ms), then increases
- *   concurrency toward the current [softCapConcurrency].
- * - On errors, immediately reduces concurrency and increases delayMs, lowering the soft cap
- *   to settle just below the server's error threshold (the "sweet spot").
- * - After a long clean streak without errors, slowly raises the soft cap by +1 to re-probe.
+ * - Defaults: starts at 8 threads / 300ms delay, max 12 threads, min 80ms delay.
+ * - On sustained successes (every 6): decreases delay proportionally when high (>300ms),
+ *   then trims -50ms down to 80ms, then raises concurrency +1 up to softCapConcurrency.
+ * - On errors (5s cooldown): eases concurrency (x0.75) and raises delay immediately,
+ *   while lowering softCapConcurrency only to (previousConcurrency - 1) so one rate-limit
+ *   wave never permanently locks downloads at 2 threads.
+ * - After 25 clean successes, re-probes softCapConcurrency +1 up to maxConcurrency.
+ * - Tracks [bestStableSpot] strictly on clean streaks (>= 10 successes) so panicked trough
+ *   states are never persisted to DataStore.
  */
 class AdaptiveDownloadController(
     initialConcurrency: Int = DEFAULT_INITIAL_CONCURRENCY,
@@ -40,17 +43,31 @@ class AdaptiveDownloadController(
     private val timeProvider: () -> Long = { System.currentTimeMillis() },
 ) {
     companion object {
-        const val DEFAULT_INITIAL_CONCURRENCY = 10
+        const val DEFAULT_INITIAL_CONCURRENCY = 8
         const val DEFAULT_INITIAL_DELAY_MS = 300L
         const val DEFAULT_MIN_CONCURRENCY = 2
-        const val DEFAULT_MAX_CONCURRENCY = 20
-        const val DEFAULT_MIN_DELAY_MS = 0L
+        const val DEFAULT_MAX_CONCURRENCY = 12
+        const val DEFAULT_MIN_DELAY_MS = 80L
         const val DEFAULT_MAX_DELAY_MS = 2000L
-        const val DEFAULT_SUCCESSES_TO_RAMP = 10
-        const val DEFAULT_SUCCESSES_TO_RAISE_SOFT_CAP = 40
+        const val DEFAULT_SUCCESSES_TO_RAMP = 6
+        const val DEFAULT_SUCCESSES_TO_RAISE_SOFT_CAP = 25
         const val DEFAULT_DELAY_DECREASE_STEP_MS = 50L
         const val DEFAULT_DELAY_INCREASE_STEP_MS = 150L
-        const val DEFAULT_ERROR_COOLDOWN_MS = 1500L
+        const val DEFAULT_ERROR_COOLDOWN_MS = 5000L
+        const val STABLE_STREAK_TO_SAVE = 10
+
+        /**
+         * Guards against loading an overly throttled trough persisted by older versions.
+         */
+        fun sanitizeSavedSpot(saved: DownloadSweetSpot?): DownloadSweetSpot {
+            if (saved == null || saved.concurrency < 6 || saved.delayMs > 600L) {
+                return DownloadSweetSpot(DEFAULT_INITIAL_CONCURRENCY, DEFAULT_INITIAL_DELAY_MS)
+            }
+            return DownloadSweetSpot(
+                concurrency = saved.concurrency.coerceIn(DEFAULT_MIN_CONCURRENCY, DEFAULT_MAX_CONCURRENCY),
+                delayMs = saved.delayMs.coerceIn(DEFAULT_MIN_DELAY_MS, DEFAULT_MAX_DELAY_MS),
+            )
+        }
     }
 
     private val mutex = Mutex()
@@ -67,6 +84,10 @@ class AdaptiveDownloadController(
 
     @Volatile
     var softCapConcurrency: Int = maxConcurrency
+        private set
+
+    @Volatile
+    var bestStableSpot: DownloadSweetSpot = DownloadSweetSpot(currentConcurrency, currentDelayMs)
         private set
 
     private var successStreak = 0
@@ -89,7 +110,6 @@ class AdaptiveDownloadController(
         try {
             waiter.await()
         } catch (t: Throwable) {
-            // If cancelled while waiting, release the slot if it was already granted to us.
             val granted = mutex.withLock {
                 if (waiters.remove(waiter)) {
                     false
@@ -138,7 +158,12 @@ class AdaptiveDownloadController(
             if (successStreak >= successesToRamp) {
                 successStreak = 0
                 if (currentDelayMs > minDelayMs) {
-                    val nextDelay = (currentDelayMs - delayDecreaseStepMs).coerceAtLeast(minDelayMs)
+                    val step = if (currentDelayMs > 300L) {
+                        maxOf(100L, currentDelayMs / 4L)
+                    } else {
+                        delayDecreaseStepMs
+                    }
+                    val nextDelay = (currentDelayMs - step).coerceAtLeast(minDelayMs)
                     if (nextDelay != currentDelayMs) {
                         currentDelayMs = nextDelay
                         changed = true
@@ -155,6 +180,14 @@ class AdaptiveDownloadController(
                     }
                 }
             }
+
+            if (cleanAfterErrorStreak >= STABLE_STREAK_TO_SAVE) {
+                val isBetter = currentConcurrency > bestStableSpot.concurrency ||
+                    (currentConcurrency == bestStableSpot.concurrency && currentDelayMs < bestStableSpot.delayMs)
+                if (isBetter) {
+                    bestStableSpot = DownloadSweetSpot(currentConcurrency, currentDelayMs)
+                }
+            }
         }
         toResume.forEach { it.complete(Unit) }
         return changed
@@ -162,7 +195,7 @@ class AdaptiveDownloadController(
 
     /**
      * Records an error/retry attempt and backs off immediately (subject to [errorCooldownMs]).
-     * Returns true if tuning parameters changed.
+     * Never overwrites [bestStableSpot] and never collapses [softCapConcurrency] to the floor.
      */
     suspend fun onError(): Boolean {
         return mutex.withLock {
@@ -175,7 +208,8 @@ class AdaptiveDownloadController(
             }
             lastErrorBackoffAtMs = now
 
-            val nextConcurrency = floor(currentConcurrency * 0.75)
+            val previousConcurrency = currentConcurrency
+            val nextConcurrency = floor(previousConcurrency * 0.75)
                 .toInt()
                 .coerceIn(minConcurrency, maxConcurrency)
             val multiplicativeDelay = (currentDelayMs * 1.5).toLong()
@@ -183,10 +217,13 @@ class AdaptiveDownloadController(
             val nextDelay = maxOf(multiplicativeDelay, additiveDelay)
                 .coerceIn(minDelayMs, maxDelayMs)
 
+            // Remember one step below the failing point instead of locking at the panicked trough.
+            val candidateSoftCap = (previousConcurrency - 1).coerceIn(minConcurrency, maxConcurrency)
+            softCapConcurrency = minOf(softCapConcurrency, candidateSoftCap)
+
             val changed = nextConcurrency != currentConcurrency || nextDelay != currentDelayMs
             currentConcurrency = nextConcurrency
             currentDelayMs = nextDelay
-            softCapConcurrency = nextConcurrency.coerceIn(minConcurrency, maxConcurrency)
             changed
         }
     }
@@ -197,5 +234,5 @@ class AdaptiveDownloadController(
     )
 
     fun summary(): String =
-        "threads=$currentConcurrency, delay=${currentDelayMs}ms, softCap=$softCapConcurrency"
+        "threads=$currentConcurrency, delay=${currentDelayMs}ms, softCap=$softCapConcurrency, best=${bestStableSpot.concurrency}@${bestStableSpot.delayMs}ms"
 }
